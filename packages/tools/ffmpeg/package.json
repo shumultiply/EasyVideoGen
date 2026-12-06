@@ -1,0 +1,17 @@
+{
+  "name": "@easyvideogen/tool-ffmpeg",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@easyvideogen/ffmpeg": "workspace:*",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "@easyvideogen/tools-scaffold": "workspace:*"
+  }
+}

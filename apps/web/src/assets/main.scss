@@ -1,0 +1,150 @@
+html:root {
+  --ui-radius: 8px;
+
+  // EasyVideoGen brand palette (star-red)
+  --brand-950: #3b0512;
+  --brand-900: #5e0819;
+  --brand-800: #8a0c22;
+  --brand-700: #b8122d;
+  --brand-600: #d91b39;
+  --brand-500: #f2334a;
+  --brand-400: #ff6a6a;
+  --evg-coral: #ff9478;
+  --evg-cream: #fff2e8;
+  --evg-peach: #ffddcb;
+  --evg-bg: #faf6f3;
+  --evg-bg-2: #f5ece7;
+  --evg-surface: #ffffff;
+  --evg-surface-2: #fff9f5;
+  --evg-ink: #2a1317;
+  --evg-ink-2: #6e5556;
+  --evg-muted: #a38b89;
+  --evg-line: #eedfd8;
+  --evg-line-2: #e4d1c9;
+  --evg-ok: #5e8c77;
+
+  --evg-font-sans: "Outfit", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --evg-font-serif: "Instrument Serif", "Songti SC", "STSong", "Noto Serif SC", serif;
+
+  // Element Plus light — mapped from brand neutrals; primary tints from App.vue runtime.
+  --el-bg-color: var(--evg-bg);
+  --el-bg-color-page: var(--evg-bg-2);
+  --el-bg-color-overlay: var(--evg-surface);
+  --el-fill-color: var(--evg-peach);
+  --el-fill-color-light: var(--evg-bg-2);
+  --el-fill-color-lighter: var(--evg-surface-2);
+  --el-fill-color-extra-light: #fffbf7;
+  --el-fill-color-dark: var(--evg-line-2);
+  --el-fill-color-darker: #d9c4bb;
+  --el-fill-color-blank: var(--evg-bg);
+  --el-border-color: var(--evg-line);
+  --el-border-color-light: #f2e8e1;
+  --el-border-color-lighter: #f6ede6;
+  --el-border-color-extra-light: #faf4ef;
+  --el-border-color-hover: #dbc9c0;
+  --el-border-color-darker: var(--evg-line-2);
+  --el-text-color-primary: var(--evg-ink);
+  --el-text-color-regular: #4a3336;
+  --el-text-color-secondary: var(--evg-ink-2);
+  --el-text-color-placeholder: var(--evg-muted);
+  --el-color-success: var(--evg-ok);
+
+  --ui-radius-small: calc(var(--ui-radius) * 0.5);
+  --ui-radius-large: calc(var(--ui-radius) * 1.5);
+  --el-border-radius-base: var(--ui-radius);
+  --el-border-radius-small: var(--ui-radius-small);
+  --td-radius-small: var(--ui-radius-small);
+  --td-radius-default: var(--ui-radius);
+  --td-radius-medium: var(--ui-radius);
+  --td-radius-large: var(--ui-radius-large);
+  --td-radius-extraLarge: var(--ui-radius-large);
+  --td-brand-color: var(--el-color-primary);
+  --td-brand-color-hover: var(--el-color-primary-light-3);
+  --td-brand-color-focus: var(--el-color-primary-light-8);
+  --td-brand-color-active: var(--el-color-primary-dark-2);
+  --td-brand-color-disabled: var(--el-color-primary-light-5);
+  --td-brand-color-light: var(--el-color-primary-light-9);
+  --td-brand-color-light-hover: var(--el-color-primary-light-8);
+  --td-text-color-brand: var(--el-color-primary);
+  --td-text-color-link: var(--el-color-primary);
+
+  font-family: var(--evg-font-sans);
+
+  .el-card {
+    --el-card-border-radius: var(--ui-radius-large);
+  }
+
+  .el-popper {
+    --el-popper-border-radius: var(--ui-radius-large);
+    --el-popover-border-radius: var(--ui-radius-large);
+  }
+
+  .el-dropdown__popper {
+    > .el-scrollbar { border-radius: max(0px, calc(var(--el-popper-border-radius) - 1px)); }
+  }
+
+  .el-dialog { --el-dialog-border-radius: var(--ui-radius-large); }
+  .el-tag { --el-tag-border-radius: var(--ui-radius-small); }
+}
+
+// EasyVideoGen dark: neutral black surfaces; red reserved for primary/accent via --el-color-primary.
+html:root.dark {
+  --evg-bg: #0d0d0f;
+  --evg-bg-2: #141417;
+  --evg-surface: #1a1a1e;
+  --evg-surface-2: #222227;
+  --evg-ink: #f4f3f5;
+  --evg-ink-2: #b9b7bd;
+  --evg-muted: #8c8a91;
+  --evg-line: #2b2b31;
+  --evg-line-2: #3a3a42;
+
+  --el-bg-color: var(--evg-bg);
+  --el-bg-color-page: var(--evg-bg);
+  --el-bg-color-overlay: var(--evg-surface);
+  --el-fill-color: var(--evg-surface-2);
+  --el-fill-color-light: var(--evg-surface);
+  --el-fill-color-lighter: #18181c;
+  --el-fill-color-extra-light: #141418;
+  --el-fill-color-dark: #2a2a30;
+  --el-fill-color-darker: #333339;
+  --el-fill-color-blank: var(--evg-bg);
+  --el-border-color: var(--evg-line);
+  --el-border-color-light: #26262c;
+  --el-border-color-lighter: #222228;
+  --el-border-color-extra-light: #1e1e24;
+  --el-border-color-hover: #45454d;
+  --el-border-color-darker: var(--evg-line-2);
+  --el-text-color-primary: var(--evg-ink);
+  --el-text-color-regular: #d8d6dc;
+  --el-text-color-secondary: var(--evg-ink-2);
+  --el-text-color-placeholder: var(--evg-muted);
+}
+
+html,
+body,
+#app {
+  margin: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.stream-markdown [data-stream-markdown="tooltip"] {
+  z-index: var(--markdown-tooltip-z-index);
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--el-border-color);
+  border-radius: 4px;
+  &:hover {
+    background-color: var(--el-border-color-darker);
+  }
+}
+*::-webkit-scrollbar-track {
+  background-color: transparent;
+}

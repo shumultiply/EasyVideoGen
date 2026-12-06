@@ -1,0 +1,46 @@
+{
+  "name": "easyvideogen",
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "patchedDependencies": {
+    "@vue-flow/core@1.48.2": "patches/vueFlowCore.patch",
+    "@earendil-works/pi-agent-core@0.85.1": "patches/piAgentCore.patch",
+    "@earendil-works/pi-coding-agent@0.85.1": "patches/piCodingAgent.patch"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "packages/nodes/*",
+    "packages/tools/*",
+    "packages/ext/*"
+  ],
+  "scripts": {
+    "dev": "bun run dev:plugins && bun run --parallel --filter '@easyvideogen/web' --filter '@easyvideogen/server' dev",
+    "dev:web": "bun run --filter '@easyvideogen/web' dev",
+    "dev:server": "bun run dev:plugins && bun run --filter '@easyvideogen/server' dev",
+    "dev:desktop": "bun run --filter '@easyvideogen/desktop' dev",
+    "dev:plugins": "NODE_ENV=dev bun run --filter './packages/tools/*' --filter './packages/nodes/*' --filter './packages/ext/*' build",
+    "stop": "bun scripts/stopDev.ts",
+    "start:server": "bun run --cwd apps/server start",
+    "build:server": "bun apps/server/scripts/buildStandalone.ts",
+    "build": "bun run build:tools && bun run build:nodes && bun run build:ext && bun run --filter '@easyvideogen/web' --filter '@easyvideogen/server' build && bun run licenses",
+    "licenses": "bun scripts/thirdPartyLicenses.ts",
+    "build:nodes": "bun -e \"import { rmSync } from '@easyvideogen/file'; import { resolve } from 'node:path'; rmSync(resolve('build/nodes'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/nodes/*' build",
+    "create:ext": "bun packages/extScaffold/create.ts",
+    "build:ext": "bun -e \"import { rmSync } from '@easyvideogen/file'; import { resolve } from 'node:path'; rmSync(resolve('build/ext'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/ext/*' build",
+    "build:desktop": "bun run --filter '@easyvideogen/desktop' build",
+    "build:mcp": "bun run --filter '@easyvideogen/mcp' build",
+    "package:desktop": "bun run --filter '@easyvideogen/desktop' package",
+    "release:desktop": "bun run apps/desktop/scripts/release.ts",
+    "typecheck": "bun run --filter '@easyvideogen/*' typecheck",
+    "build:tools": "bun -e \"import { rmSync } from '@easyvideogen/file'; import { resolve } from 'node:path'; rmSync(resolve('build/tools'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/tools/*' build"
+  },
+  "devDependencies": {
+    "@easyvideogen/file": "workspace:*",
+    "@types/bun": "^1.4.2",
+    "@types/postcss-pxtorem": "^6.1.0",
+    "postcss": "^8.5.28",
+    "postcss-pxtorem": "^6.1.0",
+    "typescript": "^7.0.2"
+  }
+}

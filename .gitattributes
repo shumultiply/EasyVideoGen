@@ -1,0 +1,2 @@
+# ACT: 补丁文件按 diff 格式保存，hunk 上下文行以“空格 + tab”开头，不参与空白检查。
+compat/**/patches/*.patch -whitespace
