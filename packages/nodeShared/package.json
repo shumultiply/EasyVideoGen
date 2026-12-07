@@ -1,0 +1,49 @@
+{
+  "name": "@easyvideogen/node-shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./promptInput": "./src/components/promptInput.vue",
+    "./promptText": "./src/promptText.ts",
+    "./referenceItem": "./src/components/referenceItem.vue",
+    "./mediaHistory": "./src/components/mediaHistory.vue",
+    "./mediaPrice": "./src/components/mediaPrice.vue",
+    "./staleProvenanceBadge": "./src/components/staleProvenanceBadge.vue",
+    "./modelForm": "./src/components/modelForm.vue",
+    "./showNodeError": "./src/showNodeError.ts",
+    "./useNodeReferences": "./src/useNodeReferences.ts",
+    "./useNodeGeneration": "./src/useNodeGeneration.ts",
+    "./useProvenanceStatus": "./src/useProvenanceStatus.ts",
+    "./useModelForm": "./src/useModelForm.ts",
+    "./useAudioTranscription": "./src/useAudioTranscription.ts",
+    "./groupNodeModels": "./src/groupNodeModels.ts",
+    "./workspaceConflict": "./src/workspaceConflict.ts",
+    "./resourceName": "./src/resourceName.ts",
+    "./agentEditButton": "./src/agentEditButton.vue",
+    "./shot": "./src/shot/index.ts",
+    "./timeline": "./src/timeline/index.ts"
+  },
+  "scripts": {
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.42",
+    "@vue-flow/core": "^1.48.2",
+    "element-plus": "^2.14.5"
+  },
+  "dependencies": {
+    "@form-create/element-ui": "^3",
+    "@tabler/icons-vue": "^3.46.0",
+    "dompurify": "3.4.16",
+    "vue-draggable-plus": "^0.6.1",
+    "x-sender": "1.4.6",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "@easyvideogen/nodes-scaffold": "workspace:*",
+    "typescript": "~6.0.3",
+    "vite": "^8.2.2",
+    "vue-tsc": "^3.3.11"
+  }
+}

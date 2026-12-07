@@ -1,0 +1,20 @@
+{
+  "name": "@easyvideogen/tool-media-generation",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./runtime": "./src/runtime.ts"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@easyvideogen/node-shared": "workspace:*",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "@easyvideogen/tools-scaffold": "workspace:*"
+  }
+}

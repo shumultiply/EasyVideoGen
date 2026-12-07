@@ -1,0 +1,26 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": [
+      "ESNext",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "vite/client"
+    ],
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ],
+      // 前端只引用工作台的纯类型入口；workbench/types.ts 不含任何运行时依赖与 @/ 别名。
+      "@easyvideogen/server/workbenchTypes": [
+        "../server/src/workbench/types.ts"
+      ],
+    },
+  },
+  "include": [
+    "src",
+    "vite.config.ts"
+  ]
+}
