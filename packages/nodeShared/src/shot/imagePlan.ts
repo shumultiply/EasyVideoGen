@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actionActiveAt, type ShotIr, type ShotIrIssue } from "./shotIr.ts";
+import { actionActiveAt, subjectIdentityIssues, type ShotIr, type ShotIrIssue } from "./shotIr.ts";
 import { formatCameraAngle, formatColorGrade, formatLighting, formatOptics } from "./dialects/shared.ts";
 
 /**
@@ -13,9 +13,10 @@ const nonEmpty = z.string().trim().min(1);
 const hand = z.enum(["left", "right"]);
 
 const imageSubject = z.strictObject({
-  id: nonEmpty,
+  id: nonEmpty.describe("稳定主体 ID；可以直接写角色 characterId，或用业务主体 ID 并在 attributes 中登记角色身份"),
   name: nonEmpty,
-  attributes: z.array(z.strictObject({ key: nonEmpty, value: nonEmpty })),
+  attributes: z.array(z.strictObject({ key: nonEmpty, value: nonEmpty }))
+    .describe("主体属性 [{ key, value }]；人物身份写 { key: \"characterId\", value: \"<角色ID>\" }，不能把 characterId 写在主体顶层"),
 });
 
 const imageContact = z.strictObject({
@@ -116,6 +117,7 @@ export function validateImagePlan(value: unknown): ImagePlanValidation {
     }
     subjectIds.add(subject.id);
   }
+  issues.push(...subjectIdentityIssues(plan.subject));
   const props = plan.props ?? [];
   const propIds = new Set<string>();
   for (const [index, prop] of props.entries()) {
@@ -577,4 +579,116 @@ export function imagePlanFromShotIr(ir: ShotIr, seconds = 0): ImagePlan {
     ...(beat?.contacts?.length ? { contacts: beat.contacts } : {}),
     lightingDirection: ir.lighting.direction,
   };
+}
+
+const comparisonFreeHands = new Set(["free", "empty", "空", "空手", "未持物"]);
+
+function normalizeHandValue(value: string | undefined) {
+  const text = value?.trim();
+  if (!text) return undefined;
+  return comparisonFreeHands.has(text.toLowerCase()) ? "free" : text;
+}
+
+/**
+ * ACT: 首帧过期核对只比较静态画面事实。字段顺序、缺省的可选字段、冗余的同值 characterId 属性
+ * 与授权确认状态都不改变画面；人物属性、环境、站位、手部、道具与必现/禁现要求仍逐项比较。
+ */
+function normalizedImagePlanForComparison(plan: ImagePlan) {
+  const subject = [...plan.subject].map(entry => {
+    const seen = new Set<string>();
+    const attributes = entry.attributes
+      .filter(attribute => !(attribute.key === "characterId" && attribute.value === entry.id))
+      .map(attribute => ({ key: attribute.key, value: attribute.value }))
+      .filter(attribute => {
+        const key = `${attribute.key}\u0000${attribute.value}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((left, right) => `${left.key}\u0000${left.value}`.localeCompare(`${right.key}\u0000${right.value}`));
+    return { id: entry.id, name: entry.name, attributes };
+  }).sort((left, right) => left.id.localeCompare(right.id));
+
+  const props = (plan.props ?? []).map(prop => {
+    const hasHand = Boolean(prop.holderId) && Boolean(prop.hand);
+    return {
+      id: prop.id,
+      name: prop.name,
+      ...(prop.holderId ? { holderId: prop.holderId } : {}),
+      ...(prop.hand ? { hand: prop.hand } : {}),
+      ...(hasHand ? { handAction: prop.handAction ?? "hold" } : prop.handAction ? { handAction: prop.handAction } : {}),
+    };
+  }).sort((left, right) => left.id.localeCompare(right.id));
+
+  const environment = plan.environment
+    ? {
+      place: plan.environment.place,
+      description: plan.environment.description,
+      crowd: [...(plan.environment.crowd ?? [])].map(crowd => ({
+        who: crowd.who,
+        doing: crowd.doing,
+        ...(crowd.interaction ? { interaction: crowd.interaction } : {}),
+      })).sort((left, right) => `${left.who}\u0000${left.doing}`.localeCompare(`${right.who}\u0000${right.doing}`)),
+    }
+    : undefined;
+
+  const placement = [...(plan.placement ?? [])].map(entry => ({
+    subjectId: entry.subjectId,
+    screen: entry.screen,
+    ...(entry.depth ? { depth: entry.depth } : {}),
+    ...(entry.facing ? { facing: entry.facing } : {}),
+  })).sort((left, right) => left.subjectId.localeCompare(right.subjectId));
+
+  const hands = [...(plan.hands ?? [])].map(entry => ({
+    subjectId: entry.subjectId,
+    ...(normalizeHandValue(entry.left) ? { left: normalizeHandValue(entry.left) } : {}),
+    ...(normalizeHandValue(entry.right) ? { right: normalizeHandValue(entry.right) } : {}),
+  })).sort((left, right) => left.subjectId.localeCompare(right.subjectId));
+
+  const contacts = [...(plan.contacts ?? [])].map(entry => ({
+    from: entry.from,
+    to: entry.to,
+    ...(entry.point ? { point: entry.point } : {}),
+  })).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+
+  const product = plan.product
+    ? (() => {
+      const { authorization: _authorization, referenceConfirmed: _referenceConfirmed, genericLookAccepted: _genericLookAccepted, ...rest } = plan.product;
+      return rest;
+    })()
+    : undefined;
+
+  return {
+    subject,
+    props,
+    environment,
+    placement,
+    hands,
+    contacts,
+    lightingDirection: plan.lightingDirection,
+    product,
+    mustAppear: [...(plan.mustAppear ?? [])].sort(),
+    mustNotAppear: [...(plan.mustNotAppear ?? [])].sort(),
+  };
+}
+
+/** 静态画面差异的字段名；空数组表示两份计划描述同一静态画面。 */
+export function imagePlanContentDifferences(left: ImagePlan, right: ImagePlan): string[] {
+  const labels: [keyof ReturnType<typeof normalizedImagePlanForComparison>, string][] = [
+    ["subject", "人物属性"],
+    ["props", "道具"],
+    ["environment", "环境"],
+    ["placement", "站位"],
+    ["hands", "手部状态"],
+    ["contacts", "接触关系"],
+    ["lightingDirection", "光线方向"],
+    ["product", "产品外观"],
+    ["mustAppear", "必现要求"],
+    ["mustNotAppear", "禁现要求"],
+  ];
+  const normalizedLeft = normalizedImagePlanForComparison(left);
+  const normalizedRight = normalizedImagePlanForComparison(right);
+  return labels
+    .filter(([key]) => JSON.stringify(normalizedLeft[key]) !== JSON.stringify(normalizedRight[key]))
+    .map(([, label]) => label);
 }

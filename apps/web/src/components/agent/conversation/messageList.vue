@@ -13,13 +13,39 @@
         :key="item.id"
         :data-message-id="item.id"
         class="messageRow"
-        :class="{ userMessage: item.role === 'user', editingMessage: editingId === item.id }">
+        :class="{ userMessage: item.role === 'user', editingMessage: editingId === item.id, compactedMessage: !!item.compacted }"
+        :tabindex="messageMenuActions(item).length ? 0 : undefined"
+        :aria-keyshortcuts="messageMenuActions(item).length ? 'Shift+F10' : undefined"
+        @contextmenu="openMessageMenu(item, $event)"
+        @keydown="handleMessageKeydown(item, $event)">
+        <div v-if="item.recoveryNotice" class="recoveryNotice" :data-recovery-notice="item.recoveryNotice.kind" role="note">
+          <div class="recoveryNoticeHead">
+            <icon-alert-triangle :size="14" aria-hidden="true" />
+            <span class="recoveryNoticeTitle">{{ item.recoveryNotice.title }}</span>
+          </div>
+          <p v-if="item.recoveryNotice.hint" class="recoveryNoticeHint">{{ item.recoveryNotice.hint }}</p>
+          <details v-if="item.recoveryNotice.detail" class="recoveryNoticeDetail">
+            <summary>技术详情</summary>
+            <pre>{{ item.recoveryNotice.detail }}</pre>
+          </details>
+        </div>
+        <template v-else>
         <chat-item :role="item.role" :variant="item.role === 'user' ? 'base' : 'text'" :textLoading="!!item.streaming && !compacting && !item.parts?.some(part => part.type === 'tool' || part.content)" animation="moving">
           <template #content>
             <div class="messageContent">
+              <span v-if="item.compacted" class="compactedBadge" role="note" title="较早消息已压缩为摘要，本次模型输入不再包含该条原文；下方保留历史供查看">已压缩</span>
               <span v-if="item.role === 'user' && item.delivery?.mode === 'steer'" class="steeringLabel" title="当前任务的补充引导，已完成的操作不会撤销"><icon-corner-down-right :size="14" aria-hidden="true" />引导</span>
               <div v-if="item.report" class="reportHeader"><icon-users-group :size="14" />{{ item.report.name }} 上报</div>
               <div v-if="item.agentMessage" class="reportHeader"><icon-users-group :size="14" />来自 {{ item.agentMessage.fromName }} 的消息</div>
+              <!-- ACT: 任务完成通知只呈现事实与产物路径；任务中心是独立业务入口，不在对话里放推进按钮。 -->
+              <div v-if="item.taskNotice" class="taskNoticeHeader" role="note">
+                <component :is="item.taskNotice.status === 'succeeded' ? IconListCheck : IconAlertTriangle" :size="14" aria-hidden="true" />
+                <span class="taskNoticeTitle">{{ taskNoticeTitle(item.taskNotice) }}</span>
+              </div>
+              <div v-if="item.taskNotice?.resultPaths.length" class="taskNoticePaths">
+                <span class="taskNoticePathsLabel">产物</span>
+                <code v-for="path in item.taskNotice.resultPaths" :key="path" class="taskNoticePath" :title="path">{{ path }}</code>
+              </div>
               <div v-if="item.id.startsWith('warning:')" class="warningHeader" role="note"><icon-alert-triangle :size="14" aria-hidden="true" />需要注意</div>
               <template v-for="part in messagePartRows.get(item.id) ?? []" :key="part.id">
                 <chat-reasoning v-if="part.type === 'thinking' && part.content" class="messageReasoning" :collapsed="part.collapsed ?? true" expandIconPlacement="left" @update:collapsed="setPartCollapsed(part, $event)">
@@ -34,13 +60,23 @@
                 </template>
                 <messageMarkdown v-if="!(part.collapsed ?? true)" :content="part.content" :streaming="!!item.streaming" :directory="directory" />
               </chat-reasoning>
-              <toolMessage v-else-if="part.type === 'tool' && !isBrowserTool(part.tool)" v-model:collapsed="part.collapsed" :tool="part.tool" :count="mergeCount(part)" :attempts="partAttempts(part)" :active="isTurnActive(item)" :directory="directory" @copy="emit('copy', $event)" />
+              <toolMessage v-else-if="part.type === 'tool' && !isBrowserTool(part.tool)" v-model:collapsed="part.collapsed" :tool="part.tool" :count="mergeCount(part)" :attempts="partAttempts(part)" :active="isTurnActive(item)" :directory="directory" />
               <messageMarkdown v-else-if="part.type === 'text' && part.content" :content="part.content" :streaming="!!item.streaming" :directory="directory" />
               </template>
-              <attachmentList v-if="item.attachments?.length" :attachments="item.attachments" :directory="directory" :imageInput="imageInput" :contextVisible="item.attachmentsVisible" />
+              <div v-if="item.attachments?.length" class="messageAttachments">
+                <!-- ACT: 以服务端实际发送/回灌结果为准；压缩后重新回灌的附件仍 visible=true，不再只看 message.compacted 强制隐藏。 -->
+                <attachmentList
+                  :attachments="item.attachments"
+                  :directory="directory"
+                  :imageInput="imageInput"
+                  :contextVisible="messageContextVisible(item)"
+                  :contextVisibleFor="attachment => attachmentContextVisible(item, attachment)" />
+                <span v-if="attachmentStateNote(item)" class="attachmentStateNote" :class="{ isCompacted: item.compacted || item.attachmentsCompacted }" role="note">{{ attachmentStateNote(item) }}</span>
+              </div>
               <div v-if="item.role === 'user'" class="messageText"><mentionContent :content="item.content" :mentions="item.mentions" :directory="directory" /></div>
               <div v-if="item.error" class="messageIssue" :class="{ messageStopped: isStoppedError(item.error) }">
                 <span role="status">{{ isStoppedError(item.error) ? "已停止" : "需要调整" }}</span>
+                <p v-if="!isStoppedError(item.error)" class="messageIssueReason">{{ errorHint(item.error) }}</p>
                 <details v-if="!isStoppedError(item.error)" class="messageIssueDetails">
                   <summary>技术详情</summary>
                   <pre>{{ item.error }}</pre>
@@ -49,32 +85,36 @@
             </div>
           </template>
         </chat-item>
-        <div v-if="!item.streaming && item.role !== 'system' && !item.grouped" class="messageActions">
-          <template v-if="editingId === item.id">
-            <el-button text size="small" :disabled="busy || deletingId !== undefined || voiceActive" @click="emit('cancelEdit')"><icon-x :size="14" />取消</el-button>
-            <span class="editingHint">正在下方编辑</span>
-          </template>
-          <template v-else>
-            <el-button v-if="messageCopyText(item)" class="messageAction" text circle aria-label="复制消息" title="复制消息" @click="emit('copy', messageCopyText(item))"><icon-copy :size="14" /></el-button>
-            <template v-if="item.role === 'user'">
-              <el-button class="messageAction" text circle :disabled="locked || remoteRunning" aria-label="编辑消息" title="编辑消息" @click="emit('edit', item)"><icon-pencil :size="14" /></el-button>
-            </template>
-            <el-button v-if="!item.report && !item.agentMessage" class="messageAction" text circle :loading="deletingId === item.id" :disabled="locked || remoteRunning" aria-label="删除消息" title="删除消息" @click="emit('delete', item)"><icon-trash v-if="deletingId !== item.id" :size="14" /></el-button>
-          </template>
-        </div>
-        <browserPanel v-if="browserMessages.tools.has(item.id)" class="browserPreview" :tools="browserMessages.tools.get(item.id)!" :directory="directory" :active="active" :live="item.id === browserMessages.liveMessageId" />
+        <browserPanel v-if="browserMessages.tools.has(item.id)" class="browserPreview" :tools="browserMessages.tools.get(item.id)!" :directory="directory" :active="active" :live="item.id === browserMessages.liveMessageId" :interactive="false" :embedded="true" />
+        </template>
       </div>
     </div>
-    <el-button v-if="messages.length && !atLatestMessage" class="scrollBottom" circle aria-label="回到最新消息" title="回到最新消息" @click="scrollToLatest()"><icon-arrow-down :size="18" /></el-button>
   </div>
+  <teleport to="body">
+    <div v-if="menu" class="messageMenuBackdrop" @pointerdown.self="closeMessageMenu(false)" @contextmenu.prevent>
+      <div
+        ref="menuElement"
+        class="messageContextMenu"
+        role="menu"
+        aria-label="消息操作"
+        :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
+        @keydown="handleMenuKeydown"
+        @contextmenu.prevent>
+        <button v-if="menuActions.includes('copy')" type="button" class="messageMenuItem" role="menuitem" @click="runMenuAction('copy')">复制</button>
+        <button v-if="menuActions.includes('edit')" type="button" class="messageMenuItem" role="menuitem" @click="runMenuAction('edit')">编辑</button>
+        <button v-if="menuActions.includes('delete')" type="button" class="messageMenuItem isDanger" role="menuitem" @click="runMenuAction('delete')">删除</button>
+      </div>
+    </div>
+  </teleport>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from "vue";
-import { IconAlertTriangle, IconArrowDown, IconAtom, IconChevronDown, IconChevronRight, IconCopy, IconCornerDownRight, IconPencil, IconTrash, IconUsersGroup, IconX } from "@tabler/icons-vue";
+import { IconAlertTriangle, IconAtom, IconChevronDown, IconChevronRight, IconCornerDownRight, IconListCheck, IconUsersGroup } from "@tabler/icons-vue";
 import browserPanel from "@easyvideogen/tool-browser/panel";
 import { isBrowserTool } from "@easyvideogen/tool-browser/client";
-import type { AgentToolCall } from "@easyvideogen/server/agent/types";
+import type { AgentToolCall, AgentTaskNotice } from "@easyvideogen/server/agent/types";
+import { writeClipboardText } from "@/lib/clipboard";
 import chatItem from "@tdesign-vue-next/chat/es/chat-item";
 import chatReasoning from "@tdesign-vue-next/chat/es/chat-reasoning";
 import messageMarkdown from "@/components/messageMarkdown.vue";
@@ -83,13 +123,73 @@ import mentionContent from "../mentionContent.vue";
 import { mentionPlainText } from "../mentionText";
 import toolMessage from "../toolMessage.vue";
 import { toolSucceeded } from "../toolOutcome";
-import type { AgentMessage, AgentMessagePart } from "../types";
+import { describeNodeError } from "@easyvideogen/node-shared/nodeErrorAdvice";
+import type { AgentAttachment, AgentMessage, AgentMessagePart } from "../types";
 import "tdesign-vue-next/es/style/index.css";
 import "@tdesign-vue-next/chat/es/style/index.css";
 
 const generationTools = new Set(["generateImage", "generateVideo", "generateMediaBatch"]);
-const props = defineProps<{ messages: AgentMessage[]; directory?: string; active: boolean; disabled: boolean; locked: boolean; busy: boolean; remoteRunning: boolean; compacting: boolean; editingId?: string; deletingId?: string; voiceActive: boolean; imageInput?: "supported" | "unsupported" | "unknown" }>();
-const emit = defineEmits<{ copy: [content: string]; edit: [message: AgentMessage]; delete: [message: AgentMessage]; cancelEdit: [] }>();
+const props = defineProps<{ messages: AgentMessage[]; directory?: string; active: boolean; disabled: boolean; locked: boolean; busy: boolean; remoteRunning: boolean; compacting: boolean; editingId?: string; imageInput?: "supported" | "unsupported" | "unknown" }>();
+const emit = defineEmits<{ edit: [message: AgentMessage]; delete: [message: AgentMessage]; atLatestChange: [atLatest: boolean] }>();
+// ACT: 附件可见性以服务端实际发送/卸载结果为准；每个附件单独判断，旧投影缺少 per-attachment 字段时才回退消息级。
+function attachmentContextVisible(message: AgentMessage, attachment: AgentAttachment): boolean | null {
+  // ACT: 附件已回灌/实际进入本轮模型输入（visible=true）优先于消息级 compacted：原文可被摘要，附件仍真实可见。
+  if (attachment.visible === true) return true;
+  if (message.compacted || message.attachmentsCompacted) return false;
+  return typeof attachment.visible === "boolean" ? attachment.visible : message.attachmentsVisible ?? null;
+}
+
+// ACT: 旧 attachmentList 调用方只看消息级 contextVisible：所有附件都明确可见（如压缩后回灌）时展示为可见，否则仍按压缩不可见。
+function messageContextVisible(message: AgentMessage): boolean | null {
+  const attachments = message.attachments ?? [];
+  if (attachments.length && attachments.every(attachment => attachment.visible === true)) return true;
+  if (message.compacted || message.attachmentsCompacted) return false;
+  return message.attachmentsVisible ?? null;
+}
+
+function attachmentStateNote(message: AgentMessage) {
+  const attachments = message.attachments ?? [];
+  if (!attachments.length) return "";
+  const states = attachments.map(attachment => ({
+    visible: attachmentContextVisible(message, attachment) !== false,
+    offloaded: attachment.offloaded === true || (attachment.offloaded === undefined && message.attachmentsVisible === false),
+    // ACT: 计划发送/发送未确认与未卸载的未发送分开提示，不能把已上传的图说成“未进入模型输入”。
+    pending: attachment.imagePlanned === true && attachment.imageSent !== true && attachment.offloaded !== true,
+    unsent: attachment.imageSent === false && attachment.imagePlanned !== true && attachment.offloaded !== true,
+  }));
+  if (states.every(item => item.visible)) return "";
+  if (message.compacted || message.attachmentsCompacted) {
+    // ACT: 压缩后部分/全部附件重新回灌时以附件级 visible 为准；只有未回灌的才提示“不再包含”。
+    return states.some(item => item.visible)
+      ? "部分附件已压缩：本次模型输入不包含被压缩的附件"
+      : "已压缩：本次模型输入不再包含这些附件";
+  }
+  if (states.some(item => item.pending)) {
+    return states.every(item => item.pending)
+      ? "附件发送尚未确认：在请求确认前不视为已进入本轮模型输入"
+      : "部分附件发送尚未确认：未确认的附件不视为已进入本轮模型输入";
+  }
+  if (states.some(item => item.unsent)) {
+    return states.every(item => item.unsent)
+      ? "附件未发送：没有进入本轮模型输入"
+      : "部分附件未发送：没有进入本轮模型输入";
+  }
+  if (states.some(item => item.visible)) {
+    return states.some(item => !item.visible && item.offloaded)
+      ? "部分附件已移出本轮：本次模型输入不包含被移出的附件"
+      : "部分附件未进入本轮模型输入";
+  }
+  return states.some(item => item.offloaded)
+    ? "已移出本轮：本次模型输入不包含这些附件"
+    : "本次模型输入不包含这些附件";
+}
+
+const taskKindLabels: Record<AgentTaskNotice["taskKind"], string> = { image: "图片任务", video: "视频任务", audio: "音频任务", node: "节点任务" };
+// ACT: 标题只给用户可辨认的类型与短 ID；完整编号在任务中心与可选择的原文里核对。
+function taskNoticeTitle(notice: AgentTaskNotice) {
+  const taskId = notice.taskId ? ` ${notice.taskId.slice(0, 8)}` : "";
+  return `${notice.status === "succeeded" ? "任务完成" : "任务失败"}：${taskKindLabels[notice.taskKind]}${taskId}`;
+}
 const browserMessages = computed(() => {
   const groups = new Map<string, { id: string; tools: AgentToolCall[] }>();
   const taskIds = new Map<string, string>();
@@ -235,7 +335,9 @@ const mergeCount = (part: DisplayPart) => mergeCounts.get(part) ?? (part.type ==
 let partRowCache = new Map<string, Map<string, DisplayPart[]>>();
 function partSignature(part: AgentMessagePart) {
   if (part.type === "tool") {
-    return `tool:${part.id}:${part.tool.status}:${part.tool.result?.length ?? 0}:${part.tool.args ? JSON.stringify(part.tool.args) : ""}:${part.tool.question?.callId ?? ""}`;
+    // ACT: 已结束工具的 args 不会再变；只把运行中的 args 纳入签名，避免长会话每次流式更新都序列化大参数。
+    const args = part.tool.status === "running" && part.tool.args ? JSON.stringify(part.tool.args) : "";
+    return `tool:${part.id}:${part.tool.status}:${part.tool.result?.length ?? 0}:${args}:${part.tool.question?.callId ?? ""}`;
   }
   return part.type === "text"
     ? `text:${part.id}:${part.content.length}`
@@ -415,6 +517,105 @@ function isStoppedError(message: string) {
   return /已停止|已取消|stopped|cancelled|canceled/i.test(message);
 }
 
+/** ACT: 主视图只给一句可操作的原因，原始异常留在技术详情里。 */
+function errorHint(message: string) {
+  return describeNodeError(message).hint;
+}
+
+type MessageMenuAction = "copy" | "edit" | "delete";
+const menu = ref<{ item: DisplayMessage; x: number; y: number }>();
+const menuElement = ref<HTMLElement>();
+const menuActions = computed<MessageMenuAction[]>(() => menu.value ? messageMenuActions(menu.value.item) : []);
+
+// ACT: 聊天正文不挂常驻或悬停操作条；编辑与删除只通过用户主动的右键/键盘上下文菜单进入。
+function messageMenuActions(item: DisplayMessage): MessageMenuAction[] {
+  if (item.recoveryNotice || item.role === "system" || item.id === props.editingId) return [];
+  const actions: MessageMenuAction[] = [];
+  if (messageCopyText(item)) actions.push("copy");
+  if (item.role === "user" && !item.streaming && !item.grouped && props.editingId === undefined && !props.locked && !props.remoteRunning) actions.push("edit");
+  if (!item.streaming && !item.grouped && !item.report && !item.agentMessage && !props.locked && !props.remoteRunning) actions.push("delete");
+  return actions;
+}
+
+function menuPosition(x: number, y: number, count: number) {
+  const width = 164;
+  const height = count * 34 + 16;
+  const maxX = typeof window === "undefined" ? x : window.innerWidth - width - 8;
+  const maxY = typeof window === "undefined" ? y : window.innerHeight - height - 8;
+  return { x: Math.max(8, Math.min(x, maxX)), y: Math.max(8, Math.min(y, maxY)) };
+}
+
+function focusMenuItem(index: number) {
+  const items = menuElement.value?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+  if (!items?.length) return;
+  items[(index + items.length) % items.length]!.focus();
+}
+
+function openMessageMenu(item: DisplayMessage, event: MouseEvent) {
+  // ACT: 输入框、文本域等自带右键菜单的控件保持浏览器原生行为，不用消息菜单覆盖。
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true'], [role='textbox'], [role='combobox']")) return;
+  // ACT: 已选中消息文字时保留浏览器原生右键复制，不清掉用户的选择。
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && selection.toString().trim()
+    && event.currentTarget instanceof Node && event.currentTarget.contains(selection.anchorNode)) return;
+  const actions = messageMenuActions(item);
+  if (!actions.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  menu.value = { item, ...menuPosition(event.clientX, event.clientY, actions.length) };
+  void nextTick(() => focusMenuItem(0));
+}
+
+function handleMessageKeydown(item: DisplayMessage, event: KeyboardEvent) {
+  if (event.target !== event.currentTarget) return;
+  if (!(event.shiftKey && event.key === "F10") && event.key !== "ContextMenu") return;
+  const actions = messageMenuActions(item);
+  if (!actions.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  menu.value = { item, ...menuPosition(rect.left + 16, rect.top + 16, actions.length) };
+  void nextTick(() => focusMenuItem(0));
+}
+
+function handleMenuKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMessageMenu(true);
+    return;
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const items = [...(menuElement.value?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+    focusMenuItem(items.indexOf(document.activeElement as HTMLElement) + (event.key === "ArrowDown" ? 1 : -1));
+    return;
+  }
+  if (event.key === "Tab") {
+    event.preventDefault();
+    closeMessageMenu(true);
+  }
+}
+
+function closeMessageMenu(restoreFocus: boolean) {
+  const item = menu.value?.item;
+  menu.value = undefined;
+  if (!restoreFocus || !item) return;
+  void nextTick(() => document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(item.id)}"]`)?.focus());
+}
+
+async function runMenuAction(action: MessageMenuAction) {
+  const item = menu.value?.item;
+  // ACT: 复制后回到原消息；编辑/删除由输入框或确认框接管焦点，不在关闭菜单时抢回。
+  closeMessageMenu(action === "copy");
+  if (!item) return;
+  if (action === "copy") {
+    // ACT: 原生写入已发出但响应丢失时结果未知，只在诊断日志保留异常，不冒充成功或失败。
+    try { await writeClipboardText(messageCopyText(item)); } catch (error) { console.warn("[复制] 明确失败", error); }
+  } else if (action === "edit") emit("edit", item);
+  else emit("delete", item);
+}
+
 const messageList = ref<HTMLDivElement>();
 const atLatestMessage = ref(true);
 let messageListInitialized = false;
@@ -436,6 +637,9 @@ function scrollToLatest() {
   element.scrollTop = element.scrollHeight;
   if (!atLatestMessage.value) atLatestMessage.value = true;
 }
+watch(atLatestMessage, value => emit("atLatestChange", value));
+watch(menuActions, actions => { if (menu.value && !actions.length) closeMessageMenu(false); });
+defineExpose({ scrollToLatest });
 
 // ACT: 末条消息的正文、工具结果、提问状态变化都可能改变可视高度；用签名覆盖这些变化，
 // 同时仍由 atLatestMessage 保证用户上翻后不强制回底。
@@ -483,13 +687,6 @@ watch([() => props.active, messageList], async ([active, element]) => {
       scrollbar-gutter: stable;
     }
 
-    .scrollBottom {
-      position: absolute;
-      right: 16px;
-      bottom: 12px;
-      z-index: 1;
-    }
-
     .welcomeMessage {
       padding: 28px 16px 16px;
       color: var(--el-text-color-primary);
@@ -501,34 +698,18 @@ watch([() => props.active, messageList], async ([active, element]) => {
       width: 100%;
       box-sizing: border-box;
       padding: 0 12px 12px;
+      border-radius: var(--ui-radius);
+      outline: none;
+      user-select: text;
 
-      .messageActions {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        margin-top: 4px;
-
-        .el-button {
-          margin: 0;
-
-          .tabler-icon {
-            flex-shrink: 0;
-          }
-        }
-
-        .messageAction {
-          width: 24px;
-          height: 24px;
-          padding: 0;
-          color: var(--el-text-color-secondary);
-        }
+      &:focus-visible {
+        outline: 2px solid var(--el-color-primary);
+        outline-offset: -2px;
       }
 
       .browserPreview { margin-top: 6px; }
 
-      &.userMessage .messageActions {
-        justify-content: flex-end;
-      }
+      &.compactedMessage.userMessage .compactedBadge { align-self: flex-end; }
 
       &.editingMessage .t-chat__inner.user .t-chat__content .t-chat__detail {
         width: 100%;
@@ -536,6 +717,52 @@ watch([() => props.active, messageList], async ([active, element]) => {
         padding: 0;
         background: transparent;
       }
+    }
+
+    // ACT: 恢复阻断/等待/跟随只在消息流内出现一次，不占顶部、不固定悬浮；原因折叠进技术详情。
+    .recoveryNotice {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0 12px 12px;
+      padding: 8px 10px;
+      border: 1px solid var(--el-color-warning-light-5);
+      border-radius: 10px;
+      background: var(--el-color-warning-light-9);
+      color: var(--el-text-color-primary);
+      font-size: 12px;
+      line-height: 18px;
+
+      .recoveryNoticeHead {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        color: var(--el-color-warning-dark-2);
+        font-weight: 600;
+      }
+
+      .recoveryNoticeTitle { flex: 1; min-width: 0; }
+      .recoveryNoticeHint { margin: 0; color: var(--el-text-color-regular); }
+
+      .recoveryNoticeDetail {
+        summary { cursor: pointer; color: var(--el-text-color-secondary); }
+
+        pre {
+          max-height: 180px;
+          margin: 4px 0 0;
+          padding: 6px 8px;
+          overflow: auto;
+          border: 1px solid var(--el-border-color-lighter);
+          border-radius: var(--ui-radius);
+          background: var(--el-bg-color);
+          color: var(--el-text-color-regular);
+          font: inherit;
+          font-size: 12px;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+      }
+
     }
 
     .t-chat__inner {
@@ -636,9 +863,41 @@ watch([() => props.active, messageList], async ([active, element]) => {
         line-height: 1.6;
       }
 
+      .compactedBadge {
+        align-self: flex-start;
+        padding: 0 6px;
+        border: 1px solid var(--el-border-color-lighter);
+        border-radius: 999px;
+        background: var(--el-fill-color-lighter);
+        color: var(--el-text-color-secondary);
+        font-size: 11px;
+        line-height: 18px;
+      }
+
+      .messageAttachments {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .attachmentStateNote {
+        align-self: flex-start;
+        color: var(--el-color-warning-dark-2);
+        font-size: 11px;
+        line-height: 16px;
+      }
+
+      .attachmentStateNote.isCompacted { color: var(--el-text-color-secondary); }
+
       .messageIssue {
         color: var(--el-text-color-secondary);
         font-size: 12px;
+
+        .messageIssueReason {
+          margin: 4px 0 0;
+          color: var(--el-text-color-regular);
+          line-height: 1.6;
+        }
 
         summary { cursor: pointer; }
 
@@ -676,6 +935,36 @@ watch([() => props.active, messageList], async ([active, element]) => {
         font-size: 12px;
       }
 
+      .taskNoticeHeader {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+
+        .taskNoticeTitle { color: var(--el-text-color-primary); }
+      }
+
+      .taskNoticePaths {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+
+        .taskNoticePathsLabel { flex-shrink: 0; }
+
+        .taskNoticePath {
+          max-width: 100%;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--el-text-color-regular);
+        }
+      }
+
       .messageMarkdown {
         display: block;
         min-width: 0;
@@ -684,6 +973,48 @@ watch([() => props.active, messageList], async ([active, element]) => {
         line-height: 1.6;
       }
     }
+  }
+}
+
+.messageMenuBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+}
+
+.messageContextMenu {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  min-width: 148px;
+  padding: 6px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+  background: var(--el-bg-color-overlay);
+  box-shadow: var(--el-box-shadow-light);
+
+  .messageMenuItem {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--el-text-color-primary);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+
+    &:hover,
+    &:focus-visible {
+      background: var(--el-fill-color-light);
+      outline: none;
+    }
+
+    &.isDanger { color: var(--el-color-warning-dark-2); }
   }
 }
 </style>

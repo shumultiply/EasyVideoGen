@@ -33,7 +33,9 @@
     "package:desktop": "bun run --filter '@easyvideogen/desktop' package",
     "release:desktop": "bun run apps/desktop/scripts/release.ts",
     "typecheck": "bun run --filter '@easyvideogen/*' typecheck",
-    "build:tools": "bun -e \"import { rmSync } from '@easyvideogen/file'; import { resolve } from 'node:path'; rmSync(resolve('build/tools'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/tools/*' build"
+    "build:tools": "bun -e \"import { rmSync } from '@easyvideogen/file'; import { resolve } from 'node:path'; rmSync(resolve('build/tools'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/tools/*' build",
+    "mcp:presets": "bun integrations/mcp/printPresets.ts",
+    "test": "bun test --isolate --pass-with-no-tests"
   },
   "devDependencies": {
     "@easyvideogen/file": "workspace:*",

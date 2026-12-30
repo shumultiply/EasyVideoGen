@@ -24,5 +24,3 @@ export { parseTextProvider, type TextProviderConfig, type TextProviderModel } fr
 
 export const languageProviders: readonly ProviderDefinition<typeof deepSeek.rules>[] = [deepSeek, aliyun, volcengine, kimi, minimax];
 export const mediaProviders = [minimaxVideo, volcengineSeedance, aliyunWan, qianwenImage] as const;
-// ACT: 媒体偏好未指定时视频默认回落 MiniMax；仅视频范围，图片和音频仍需用户显式选择。
-export const defaultMediaProvider = { video: { providerId: "minimaxVideo", modelId: "MiniMax-H3" } } as const;

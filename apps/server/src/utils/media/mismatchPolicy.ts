@@ -19,6 +19,8 @@ export type ParamAdjustment = {
 };
 
 export type CapabilityModel = {
+  adapter?: unknown;
+  audio?: unknown;
   mode?: unknown;
   referenceLimits?: { image?: number; video?: number; audio?: number };
   ratios?: unknown;
@@ -40,7 +42,9 @@ type CapabilityResult = {
 };
 
 // ACT: 参考媒体与提示词等基础字段不是可收敛的能力参数，不允许通过 disabledParams 移除。
-const protectedParams = new Set(["providerId", "modelId", "prompt", "outputDirectory", "images", "videos", "audios", "firstFrame", "lastFrame"]);
+const protectedParams = new Set(["providerId", "modelId", "prompt", "outputDirectory", "images", "videos", "audios", "firstFrame", "lastFrame", "framePlan"]);
+// ACT: 这些参数直接对应用户确认过的音频/负向内容合同；不支持时绝不能按 clamp 静默删除。
+const strictDisabledParams = new Set(["generateAudio", "negativePrompt"]);
 
 function stringList(value: unknown) {
   return Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === "string" && !!item.trim()).map(item => item.trim()))] : [];
@@ -125,6 +129,48 @@ function disabledParams(value: unknown) {
   return new Set(stringList(value).filter(name => !protectedParams.has(name)));
 }
 
+export type VideoCapabilityProfile = {
+  disabled: ReadonlySet<string>;
+  ratios: string[];
+  allowedDurations: number[];
+  allowedResolutions: string[];
+  /** 未锁定时长按默认值与 clamp 策略后的实际时长。 */
+  duration?: number;
+  /** 实际时长下可选的分辨率；模型未声明 durationResolutionMap 时为空。 */
+  resolutionCandidates: string[];
+};
+
+/**
+ * ACT: 按与 resolveCapabilityPolicy 相同的默认与 clamp 规则投影视频能力，
+ * 供提交前校验锁定值使用；锁定校验与实际归一化必须基于同一套时长/分辨率规则。
+ */
+export function videoCapabilityProfile(model: CapabilityModel, requestedDuration?: number): VideoCapabilityProfile {
+  const policy: MismatchPolicy = model.mismatchPolicy === "clamp" ? "clamp" : "error";
+  const disabled = disabledParams(model.disabledParams);
+  const defaults = modelDefaults(model.defaults);
+  const map = durationMap(model.durationResolutionMap);
+  const allowedDurations = [...new Set(map.flatMap(entry => entry.durations))];
+  const allowedResolutions = [...new Set(map.flatMap(entry => entry.resolutions))];
+  let duration = requestedDuration;
+  if (duration === undefined && !disabled.has("duration") && defaults.duration !== undefined
+    && (!allowedDurations.length || allowedDurations.includes(defaults.duration))) {
+    duration = defaults.duration;
+  }
+  if (duration !== undefined && allowedDurations.length && !allowedDurations.includes(duration) && policy === "clamp") {
+    duration = nearestNumber(duration, allowedDurations);
+  }
+  const matched = duration !== undefined ? map.filter(entry => entry.durations.includes(duration!)) : [];
+  const resolutionCandidates = matched.length ? [...new Set(matched.flatMap(entry => entry.resolutions))] : allowedResolutions;
+  return { disabled, ratios: stringList(model.ratios), allowedDurations, allowedResolutions, duration, resolutionCandidates };
+}
+
+/** 在真实能力表里支持指定分辨率的时长列表；用于锁定不满足时给出可执行时长建议。 */
+export function videoDurationsForResolution(model: CapabilityModel, resolution: string): number[] {
+  return [...new Set(durationMap(model.durationResolutionMap)
+    .filter(entry => entry.resolutions.some(value => tokenEqual(value, resolution)))
+    .flatMap(entry => entry.durations))].sort((left, right) => left - right);
+}
+
 /**
  * 按模型描述符归一化媒体请求：补默认值、处理禁用参数，并按 mismatchPolicy 收敛或拒绝超能力参数。
  * 返回的 request 可用于任务提交；issues 非空时应按 400 返回；adjustments 记录所有实际改动。
@@ -144,15 +190,26 @@ export function resolveCapabilityPolicy(model: CapabilityModel, mediaType: Media
   for (const field of disabled) {
     const value = next[field];
     if (value === undefined || value === null) continue;
-    if (policy === "error") {
-      issues.push({ code: "PARAM_DISABLED", field, actual: String(value), message: `目标模型不支持参数 ${field}，请移除后重试` });
+    // ACT: generateAudio=false、negativePrompt 空串只是“不要音频/没有负向词”的默认交付合同，
+    // 不代表模型需要消费该参数；只有 true 或非空内容才按不支持拒绝。
+    if (strictDisabledParams.has(field) && (value === false || (typeof value === "string" && !value.trim()))) continue;
+    const audioUnsupported = field === "generateAudio" && model.audio === false;
+    if (policy === "error" || strictDisabledParams.has(field) || audioUnsupported) {
+      issues.push({
+        code: "PARAM_DISABLED", field, actual: String(value),
+        message: audioUnsupported ? "当前模型固定生成无声视频，不支持原生音频；请关闭 generateAudio 或切换支持原生音频的模型" : `目标模型不支持参数 ${field}，请移除后重试`,
+      });
       continue;
     }
     delete next[field];
     adjust(field, value, null, "disabled", `目标模型不支持参数 ${field}，已忽略该参数`);
   }
 
-  const ratioValues = mediaType === "image"
+  const adapter = model.adapter && typeof model.adapter === "object" ? model.adapter as { protocol?: unknown; prompt?: unknown } : undefined;
+  const frameAdaptiveOnly = mediaType === "video"
+    && adapter?.protocol === "ark.contentGeneration.v3" && adapter?.prompt === "seedance25"
+    && Boolean((next as { firstFrame?: unknown }).firstFrame || (next as { lastFrame?: unknown }).lastFrame);
+  const ratioValues = frameAdaptiveOnly ? ["adaptive"] : mediaType === "image"
     ? (stringList(model.ratios).length ? stringList(model.ratios) : stringList(model.imageRatios))
     : stringList(model.ratios);
   const map = durationMap(model.durationResolutionMap);
@@ -202,10 +259,8 @@ export function resolveCapabilityPolicy(model: CapabilityModel, mediaType: Media
       }
     }
 
-    const resolutionCandidates = next.duration !== undefined
-      ? [...new Set(map.filter(entry => entry.durations.includes(next.duration!)).flatMap(entry => entry.resolutions))]
-      : allResolutions;
-    const candidates = resolutionCandidates.length ? resolutionCandidates : allResolutions;
+    // ACT: 分辨率候选与实际时长组合由 videoCapabilityProfile 统一投影，避免锁定校验和归一化各算一套。
+    const candidates = videoCapabilityProfile(model, next.duration).resolutionCandidates;
     if (next.resolution !== undefined && candidates.length && !candidates.some(value => tokenEqual(value, next.resolution!))) {
       if (policy === "clamp") {
         const to = nearestLabel(next.resolution, candidates);

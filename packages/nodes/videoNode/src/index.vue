@@ -12,6 +12,7 @@
       <el-button :icon="IconLayersSubtract" text :disabled="!outputFile || uploading || exporting || actions?.processing" @click.stop="actions?.open('separate')">分离音视频</el-button>
       <el-button :icon="IconScissors" text :disabled="!outputFile || uploading || exporting || actions?.processing" @click.stop="actions?.open('trim')">截取片段</el-button>
       <el-button :icon="IconMovie" text :loading="actions?.creatingAnalysis" :disabled="!outputFile || uploading || exporting || actions?.processing || actions?.creatingAnalysis" @click.stop="actions?.createFrameAnalysis()">逐帧拉片</el-button>
+      <shotContinuation :player="player" :disabled="uploading || exporting || actions?.processing" />
       <el-button v-if="isComposition && openTimeline" :icon="IconTimeline" text :disabled="exporting" title="修改来源镜头或时间轴后重新导出；不伪造 Prompt 重生成" aria-label="修改来源镜头或时间轴" @click.stop="openTimeline?.()">修改来源/时间轴</el-button>
       <el-button
         :icon="IconTransfer"
@@ -69,8 +70,10 @@ import { ElButton, ElMessage, ElProgress, ElDropdown, ElDropdownMenu, ElDropdown
 import { nodeSkeleton, nodeTools, useNode, useNodeVersions, z, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
 import mediaHistory from "@easyvideogen/node-shared/mediaHistory";
 import { uploadedResourceLabel } from "@easyvideogen/node-shared/resourceName";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import videoPlayer from "./components/videoPlayer.vue";
 import videoActions from "./components/videoActions.vue";
+import shotContinuation from "./components/shotContinuation.vue";
 
 defineOptions({
   inheritAttrs: false,
@@ -82,7 +85,7 @@ defineOptions({
 const { node, nodeProps, outputs, nodeEvent, files, updateNodeInternals } = useNode({
   label: "视频",
 });
-const { entries, candidateEntry, applyVersion, acceptVersion } = useNodeVersions(outputs, "video", "VIDEO");
+const { entries, candidateEntry, findDuplicateVersion, applyVersion, acceptVersion } = useNodeVersions(outputs, "video", "VIDEO");
 const fileInput = ref<HTMLInputElement>();
 const history = ref<InstanceType<typeof mediaHistory>>();
 const uploading = ref(false);
@@ -159,9 +162,11 @@ nodeTools.register({
     }).optional(),
   }),
   execute({ url, mimeType, prompt, model, params, inputsHash, provenance, lineage }) {
+    const duplicate = findDuplicateVersion({ url, mimeType }, params);
+    if (duplicate) return { version: duplicate.version, prompt: duplicate.prompt, duplicate: true };
     const entry = applyVersion({ url, mimeType }, "generate", "active", { prompt, model, params, inputsHash, provenance });
     if (lineage) node.data.lineage = lineage;
-    return { version: entry.version, prompt: entry.prompt };
+    return { version: entry.version, prompt: entry.prompt, duplicate: entry.duplicate === true };
   },
 });
 
@@ -178,8 +183,8 @@ async function uploadVideo(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   if (!file || uploading.value || exporting.value) return;
-  if (!file.type.startsWith("video/")) return void ElMessage.error("请选择视频文件");
-  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.error("视频不能为空且不能超过 100 MB");
+  if (!file.type.startsWith("video/")) return void ElMessage.warning("请选择视频文件");
+  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.warning("视频不能为空且不能超过 100 MB");
   uploading.value = true;
   try {
     const url = await files.uploadFile(file);
@@ -195,8 +200,7 @@ async function uploadVideo(event: Event) {
 }
 
 function showError(error: unknown, fallback: string) {
-  const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
-  ElMessage.error(message || (error instanceof Error ? error.message : fallback));
+  ElMessage.warning(userFacingErrorMessage(error, fallback));
 }
 </script>
 

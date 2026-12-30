@@ -203,7 +203,7 @@ Final checklist:
 - [ ] Physical text is handled as reference assets
 - [ ] No structural rollback / no loop
 - [ ] If using A9.2 (Seedance 2.5), the final delivery contains only fields permitted by A9.2, with no legacy three-section shell, 2.0 shell, or shot-numbered primary structure
-- [ ] The template matches the family + mode parsed by A0.2, and duration / resolution / aspect ratio / reference limits do not exceed the model descriptor
+- [ ] The template matches the family + mode resolved in step 4 “Resolve the real model” of the workflow skill's main flow, and duration / resolution / aspect ratio / reference limits do not exceed the model descriptor
 - [ ] Generated reference images, if any, are used only for Reference binding, their appearance is labeled as a design proposal, and they do not improperly introduce blocking / lighting / story content, supplementary for A1.2 case two
 
 **Checklist complete → output the final version.**

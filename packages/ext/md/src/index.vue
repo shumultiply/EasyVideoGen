@@ -307,8 +307,8 @@ const editorOptions: Partial<EditorOptions> = {
         const path = resolveDocumentPath(link.getAttribute("href") || "", props.context.resource.path);
         if (!path) return false;
         event.preventDefault();
-        void props.context.openFile(path).catch(error => ElMessage.error(error instanceof Error ? error.message : translate("无法打开文档链接")));
-      } catch (error) { event.preventDefault(); ElMessage.error(error instanceof Error ? error.message : translate("文档链接无效")); }
+        void props.context.openFile(path).catch(error => ElMessage.warning(error instanceof Error ? error.message : translate("无法打开文档链接")));
+      } catch (error) { event.preventDefault(); ElMessage.warning(error instanceof Error ? error.message : translate("文档链接无效")); }
       return true;
     },
   },
@@ -413,7 +413,7 @@ function queueImages(files: File[]) {
         completed++;
       }
     } catch (error) {
-      if (!lifetime.signal.aborted) ElMessage.error(translate("已导入 {0}/{1} 张图片：{2}", { 0: completed, 1: files.length, 2: error instanceof Error ? error.message : translate("图片导入失败") }));
+      if (!lifetime.signal.aborted) ElMessage.warning(translate("已导入 {0}/{1} 张图片：{2}", { 0: completed, 1: files.length, 2: error instanceof Error ? error.message : translate("图片导入失败") }));
     } finally { importing.value -= files.length; }
   });
 }
@@ -538,7 +538,7 @@ async function copyMarkdown() {
     await props.context.writeClipboardText(props.context.text);
     ElMessage.success(translate("已复制 Markdown"));
   } catch {
-    ElMessage.error(translate("复制失败，请检查剪贴板权限"));
+    ElMessage.warning(translate("复制失败，请检查剪贴板权限"));
   }
 }
 

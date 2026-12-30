@@ -19,7 +19,7 @@ export const defaultCanvasShortcuts = {
   handTool: "KeyH",
   arrange: "Alt+Shift+KeyF",
   search: `${primaryModifier}+KeyF`,
-  delete: "Backspace",
+  delete: "Backspace / Delete",
   copy: `${primaryModifier}+KeyC`,
   paste: `${primaryModifier}+KeyV`,
   undo: `${primaryModifier}+KeyZ`,
@@ -129,4 +129,12 @@ export function shortcutPressed(event: Pick<KeyboardEvent, "ctrlKey" | "altKey" 
 export function shortcutLabel(binding: string) {
   return getShortcutBindings(binding).map(value => value.split("+")
     .map(part => keyLabels[part] ?? (part.startsWith("Numpad") ? t`小键盘 ${part.slice(6)}` : part.replace(/^(?:Key|Digit)/, ""))).join(" + ")).join(" / ");
+}
+
+/** ACT: 滚轮缩放提示读取当前绑定的实际修饰键；None 表示无需按键，空绑定明确提示未设置。 */
+export function wheelZoomHint(binding: string) {
+  const bindings = getShortcutBindings(binding);
+  if (!bindings.length) return "滚轮缩放未设置";
+  if (bindings.includes("None")) return "滚轮调整缩放";
+  return `按住 ${shortcutLabel(binding)} 滚轮调整缩放`;
 }

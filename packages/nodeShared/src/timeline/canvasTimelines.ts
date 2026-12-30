@@ -5,6 +5,8 @@
 export const canvasTimelineDocumentPath = "timeline/canvases.json";
 export const canvasTimelineDocumentVersion = 1;
 export const canvasTimelineDocumentKind = "easyvideogenCanvasTimelines";
+// ACT: 旧版产品名写下的画布文档仍要能打开；只在读取时兼容，写回统一用当前 kind 完成升级。
+const legacyCanvasTimelineDocumentKinds: readonly string[] = ["actgenCanvasTimelines"];
 
 export interface CanvasTimelineDocument {
   version: typeof canvasTimelineDocumentVersion;
@@ -38,7 +40,9 @@ export function canvasTimelineKey(document: CanvasTimelineDocument, canvasPath: 
 export function readCanvasTimelineDocument(value: unknown): CanvasTimelineDocument | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as { version?: unknown; kind?: unknown; timelines?: unknown };
-  if (record.version !== canvasTimelineDocumentVersion || record.kind !== canvasTimelineDocumentKind) return undefined;
+  const kindAccepted = record.kind === canvasTimelineDocumentKind
+    || (typeof record.kind === "string" && legacyCanvasTimelineDocumentKinds.includes(record.kind));
+  if (record.version !== canvasTimelineDocumentVersion || !kindAccepted) return undefined;
   if (!record.timelines || typeof record.timelines !== "object" || Array.isArray(record.timelines)) return undefined;
   return {
     version: canvasTimelineDocumentVersion,

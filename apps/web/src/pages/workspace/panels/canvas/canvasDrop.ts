@@ -3,6 +3,7 @@ import { ElMessage } from "element-plus";
 import type { useVueFlow } from "@vue-flow/core";
 import { uploadNodeFile } from "@easyvideogen/nodes-scaffold/workspaceFiles";
 import type { NodeOutput } from "@easyvideogen/nodes-scaffold/values";
+import { decodeTextFile } from "@easyvideogen/server/documentFormats";
 import { mediaKind as classifyMediaKind } from "@easyvideogen/server/mediaKind";
 import { uploadedResourceLabel } from "@easyvideogen/node-shared/resourceName";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
@@ -92,7 +93,9 @@ export async function dropCanvasFiles(event: DragEvent, context: CanvasFileConte
     signal.throwIfAborted();
     if (path) {
       const { data } = await axios.get<Blob>("/api/assets/read", { params: { path }, responseType: "blob", signal });
-      droppedFiles = [new File([data], path.split("/").pop()!, { type: data.type })];
+      const file = new File([data], path.split("/").pop()!, { type: data.type });
+      Object.defineProperty(file, "easyvideogenSourcePath", { value: path });
+      droppedFiles = [file];
     }
     await importCanvasFiles(droppedFiles, position, context);
   } catch (error) {
@@ -117,10 +120,26 @@ export async function importCanvasFiles(droppedFiles: File[], position: { x: num
       if (nodeKind !== "image" && nodeKind !== "audio" && nodeKind !== "video" && nodeKind !== "text") throw new Error(`${file.name}：该文件类型暂不支持导入画布`);
       const type = `remote-${nodeKind}Node`;
       if (!availableNodes.some(node => node.type === type)) throw new Error(`${file.name}：请先安装并启用对应的基础节点`);
+      const sourcePath = (file as File & { easyvideogenSourcePath?: unknown }).easyvideogenSourcePath;
       let output: NodeOutput | undefined;
       let textSnapshot: string | undefined;
+      let textSource: { name: string; path?: string; size: number; sha256: string } | undefined;
       if (nodeKind === "text") {
-        textSnapshot = await file.text();
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        try {
+          textSnapshot = decodeTextFile(bytes);
+        } catch {
+          throw new Error(`${file.name}：无法读取文本，仅支持 UTF-8 或带 BOM 的 UTF-16 编码；未导入画布，请转换编码后重试`);
+        }
+        if (!textSnapshot.trim()) throw new Error(`${file.name}：文件内容为空，未导入画布`);
+        const digest = await crypto.subtle.digest("SHA-256", buffer);
+        textSource = {
+          name: file.name,
+          ...(typeof sourcePath === "string" && sourcePath ? { path: sourcePath } : {}),
+          size: buffer.byteLength,
+          sha256: [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join(""),
+        };
       } else {
         copiedPath = await uploadNodeFile(files, id, file);
         output = { dataType: nodeKind === "image" ? "IMAGE" : nodeKind === "audio" ? "AUDIO" : "VIDEO", value: { url: copiedPath, mimeType } };
@@ -128,7 +147,7 @@ export async function importCanvasFiles(droppedFiles: File[], position: { x: num
       signal.throwIfAborted();
       const label = nodeKind === "text" ? file.name : uploadedResourceLabel(file.name, nodeKind === "image" ? "图片" : nodeKind === "audio" ? "音频" : "视频", id);
       flow.addNodes({ id, type, position: { x: position.x + index * 32, y: position.y + index * 32 },
-        data: nodeKind === "text" ? { label, textSnapshot } : { label, outputs: { [nodeKind]: output } } });
+        data: nodeKind === "text" ? { label, textSnapshot, sourceFile: textSource } : { label, outputs: { [nodeKind]: output } } });
       importedIds.push(id);
     } catch (error) {
       if (copiedPath) await files.remove(copiedPath).catch(showError);
@@ -140,5 +159,5 @@ export async function importCanvasFiles(droppedFiles: File[], position: { x: num
 }
 
 function showError(error: unknown) {
-  ElMessage.error(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : "文件导入失败");
+  ElMessage.warning(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : "文件导入失败");
 }

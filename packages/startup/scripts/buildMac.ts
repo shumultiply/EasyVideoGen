@@ -46,8 +46,8 @@ await run(["xcrun", "clang++", ...targetFlags, "-dynamiclib", "-Os", "-flto", "-
   "-Wl,-dead_strip", "-Wl,-install_name,@rpath/libthorvg.dylib", "-Xlinker", "-exported_symbols_list", "-Xlinker", exportsPath,
   "-o", join(targetDir, "libthorvg.dylib")]);
 await run(["xcrun", "clang", ...targetFlags, "-dynamiclib", "-Os", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra",
-  "-framework", "AppKit", "-framework", "QuartzCore", "-framework", "CoreGraphics",
-  join(packageDir, "native/macSplash.m"), "-Wl,-dead_strip", "-Wl,-install_name,@rpath/nativeSplash.dylib", "-o", join(targetDir, "nativeSplash.dylib")]);
+  "-framework", "AppKit", "-framework", "QuartzCore", "-framework", "CoreGraphics", "-framework", "WebKit",
+  join(packageDir, "native/macSplash.m"), join(packageDir, "native/macWebView.m"), "-Wl,-dead_strip", "-Wl,-install_name,@rpath/nativeSplash.dylib", "-o", join(targetDir, "nativeSplash.dylib")]);
 mkdirSync(outputDir, { recursive: true });
 // ACT: 直接保留链接器产物，不再 strip 或重签；ARM 依赖链接器自带的签名。
 for (const fileName of ["libthorvg.dylib", "nativeSplash.dylib"]) {

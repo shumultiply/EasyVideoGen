@@ -1,20 +1,22 @@
 import { t, translateMessage } from "@/lib/i18n";
 import { mkdir, readFile, realpath, rmdir, stat, unlink } from "@easyvideogen/file";
 import { join, relative } from "node:path";
+import { createHash } from "node:crypto";
 import { mediaProviders, type Provider } from "@easyvideogen/providers";
 import type { GeneratedMedia, MediaAdapter, MediaGenerationRequest, MediaModel, MediaPromptEnhancement, MediaReference } from "@easyvideogen/tools-scaffold/runtime";
 import conf from "@/utils/conf";
 import { getMediaProvider, getMediaProviderApiKey, listMediaProviders, loadMediaProviderSource } from "@/utils/media/provider";
+import { referenceLimits, registerRequestPolicyFallbackHost } from "@/utils/media/requestPolicy";
 import { isBuiltInMediaProvider } from "@/utils/media/builtinProviders";
 import { lockWorkspaceFiles, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
 import { beginGeneration, getProviderPrice } from "@/utils/media/billing";
-import { detectMimeType, readPriceReference } from "@/utils/media/priceReference";
+import { detectMimeType, imageHasAlpha, readPriceReference } from "@/utils/media/priceReference";
 import { commitDownloadedAsset, discardDownloadedPart, downloadAssetToPart, readFileHeader } from "@/utils/media/download";
 import { hasBlackFrame, workspaceFfmpeg } from "@/utils/media/blackFrame";
 import { stripVideoAudio } from "@/utils/media/audioContract";
 import { probeMedia } from "@/utils/media/probe";
 import { acquireMediaSlot } from "@/utils/media/semaphore";
-import { validateReferenceMedia } from "@/utils/media/validateReferenceMedia";
+import { referenceMediaValidationMessage, validateReferenceMedia } from "@/utils/media/validateReferenceMedia";
 import { adapterOfModel as registeredModelAdapter } from "@easyvideogen/node-shared/shot";
 
 const maxMediaSize = 100 * 1024 * 1024;
@@ -80,20 +82,8 @@ function requiresApiKey(rules: unknown) {
   return Array.isArray(rules) && rules.some(rule => !!rule && typeof rule === "object" && (rule as { field?: unknown }).field === "apiKey");
 }
 
-export function referenceLimits(mode: unknown) {
-  if (!Array.isArray(mode)) return undefined;
-  const limits: { image?: number; video?: number; audio?: number } = {};
-  for (const entry of mode) {
-    if (!Array.isArray(entry)) continue;
-    for (const token of entry) {
-      const matched = typeof token === "string" ? /^(image|video|audio)Reference:(\d+)$/.exec(token) : null;
-      if (!matched) continue;
-      const type = matched[1] as "image" | "video" | "audio";
-      limits[type] = Math.max(limits[type] ?? 0, Number(matched[2]));
-    }
-  }
-  return Object.keys(limits).length ? limits : undefined;
-}
+// ACT: 参考限额定义在 requestPolicy 叶模块，这里只保留原导出名，行为不变。
+export { referenceLimits } from "@/utils/media/requestPolicy";
 
 export async function listMediaModels(): Promise<MediaModel[]> {
   const installedProviders = await listMediaProviders();
@@ -132,7 +122,197 @@ export async function listMediaModels(): Promise<MediaModel[]> {
   });
 }
 
-export async function readReference(cwd: string, reference: MediaReference, mediaType: string, signal?: AbortSignal): Promise<Extract<MediaInput, { type: "base64" }>> {
+export type DerivedReferenceEvidence = {
+  path: string;
+  sha256: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  fileBytes: number;
+  base64Bytes: number;
+  sourceMimeType: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  sourceBytes: number;
+  encoding: "original" | "jpeg" | "webp" | "png";
+  reason: "efficient" | "reencode" | "sizeCap" | "http413";
+};
+
+export type ProviderRequestEvidence = {
+  requests: number;
+  requestBodyBytes: (number | null)[];
+  responses: { status: number; bodyBytes?: number }[];
+};
+
+export type MediaGenerationEvidence = {
+  references: DerivedReferenceEvidence[];
+  request?: ProviderRequestEvidence;
+};
+
+type DerivedReferenceImage = {
+  bytes: Uint8Array;
+  mimeType: string;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  encoding: DerivedReferenceEvidence["encoding"];
+  reason: DerivedReferenceEvidence["reason"];
+};
+
+// ACT: 生成参考版优先原尺寸与高质量编码；10 MiB 只是单张灾难上限，仅明确 413 后才按级等比缩小。
+const referenceImageCapBytes = 10 * 1024 * 1024;
+const referenceImageQuality = 95;
+const referenceImageShrinkEdges = [2048, 1536, 1024] as const;
+const referenceImageShrinkTtlMs = 30 * 60 * 1000;
+const referenceImageShrinkLevels = new Map<string, { level: number; at: number }>();
+const referenceTranscodableMimes = new Set(["image/png", "image/bmp", "image/tiff", "image/avif"]);
+
+function inlineBase64Bytes(fileBytes: number) {
+  return Math.ceil(fileBytes / 3) * 4;
+}
+
+function fitReferenceImage(width: number, height: number, maxEdge: number) {
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+// ACT: 413 缩图等级按工作区 + 供应商 + 模型隔离，避免 A 项目的 413 影响 B 项目的同一张原图。
+function referenceShrinkScope(workspace: string, providerId: string | undefined, modelId: string | undefined) {
+  return `${workspace}\u0000${providerId ?? ""}\u0000${modelId ?? ""}`;
+}
+
+function referenceShrinkKey(scope: string, sha256: string) {
+  return `${scope}\u0000${sha256}`;
+}
+
+function referenceShrinkLevel(scope: string, sha256: string) {
+  const key = referenceShrinkKey(scope, sha256);
+  const entry = referenceImageShrinkLevels.get(key);
+  if (!entry) return 0;
+  if (Date.now() - entry.at > referenceImageShrinkTtlMs) {
+    referenceImageShrinkLevels.delete(key);
+    return 0;
+  }
+  return entry.level;
+}
+
+function rememberReferenceShrink(scope: string, hashes: readonly string[]) {
+  const now = Date.now();
+  for (const hash of hashes) {
+    const key = referenceShrinkKey(scope, hash);
+    const previous = referenceImageShrinkLevels.get(key);
+    const level = Math.min((previous && now - previous.at <= referenceImageShrinkTtlMs ? previous.level : 0) + 1, referenceImageShrinkEdges.length);
+    referenceImageShrinkLevels.delete(key);
+    referenceImageShrinkLevels.set(key, { level, at: now });
+  }
+  while (referenceImageShrinkLevels.size > 256) referenceImageShrinkLevels.delete(referenceImageShrinkLevels.keys().next().value!);
+}
+
+function clearReferenceShrink(scope: string, hashes: readonly string[]) {
+  for (const hash of hashes) referenceImageShrinkLevels.delete(referenceShrinkKey(scope, hash));
+}
+
+async function encodeReferenceImage(source: Uint8Array, format: "jpeg" | "webp" | "png", options: { maxEdge?: number; quality?: number; lossless?: boolean } = {}) {
+  let image = new Bun.Image(source);
+  if (options.maxEdge !== undefined) image = image.resize(options.maxEdge, options.maxEdge, { fit: "inside", withoutEnlargement: true });
+  if (format === "jpeg") image = image.jpeg({ quality: options.quality ?? referenceImageQuality });
+  else if (format === "webp") image = options.lossless ? image.webp({ lossless: true }) : image.webp({ quality: options.quality ?? referenceImageQuality });
+  else image = image.png();
+  return new Uint8Array(await image.buffer());
+}
+
+async function compressReferenceImage(
+  source: Uint8Array,
+  sourceWidth: number,
+  sourceHeight: number,
+  format: "jpeg" | "webp" | "png",
+  reason: DerivedReferenceImage["reason"],
+  signal: AbortSignal | undefined,
+  options: { edge?: number; quality?: number } = {},
+): Promise<DerivedReferenceImage> {
+  const originalEdge = Math.max(sourceWidth, sourceHeight);
+  let edge = Math.max(1, Math.min(originalEdge, options.edge ?? originalEdge));
+  const firstQuality = options.quality ?? referenceImageQuality;
+  const qualities = format === "png" ? [0] : firstQuality < referenceImageQuality ? [firstQuality] : [referenceImageQuality, 90, 85, 80];
+  const fallbackQuality = format === "png" ? 0 : Math.min(firstQuality, 88);
+  let last: DerivedReferenceImage | undefined;
+  for (let round = 0; round < 9; round++) {
+    for (const quality of round === 0 ? qualities : [fallbackQuality]) {
+      signal?.throwIfAborted();
+      const bytes = await encodeReferenceImage(source, format, { ...(edge < originalEdge ? { maxEdge: edge } : {}), ...(quality ? { quality } : {}) });
+      const dims = edge < originalEdge ? fitReferenceImage(sourceWidth, sourceHeight, edge) : { width: sourceWidth, height: sourceHeight };
+      const candidate: DerivedReferenceImage = { bytes, mimeType: `image/${format}`, width: dims.width, height: dims.height, sourceWidth, sourceHeight, encoding: format, reason };
+      if (bytes.byteLength <= referenceImageCapBytes) return candidate;
+      last = candidate;
+    }
+    if (edge <= 256 || round === 8) break;
+    edge = Math.max(256, Math.floor(edge * 0.85));
+  }
+  return last!;
+}
+
+async function deriveReferenceImage(source: Uint8Array, sourceMimeType: string, level: number, signal?: AbortSignal): Promise<DerivedReferenceImage> {
+  let metadata: { width: number; height: number } | undefined;
+  try { metadata = await new Bun.Image(source).metadata(); }
+  catch { metadata = undefined; }
+  signal?.throwIfAborted();
+  if (!metadata?.width || !metadata?.height) {
+    return { bytes: source, mimeType: sourceMimeType, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, encoding: "original", reason: "efficient" };
+  }
+  const sourceWidth = metadata.width;
+  const sourceHeight = metadata.height;
+  const alpha = imageHasAlpha(source, sourceMimeType);
+  const lowDetail = sourceMimeType === "image/png" && (source.byteLength * 8) / (sourceWidth * sourceHeight) < 4;
+  const keep = (reason: DerivedReferenceImage["reason"]): DerivedReferenceImage => ({
+    bytes: source, mimeType: sourceMimeType, width: sourceWidth, height: sourceHeight, sourceWidth, sourceHeight, encoding: "original", reason,
+  });
+  const reencoded = (bytes: Uint8Array, mimeType: string, encoding: DerivedReferenceImage["encoding"], reason: DerivedReferenceImage["reason"]): DerivedReferenceImage => ({
+    bytes, mimeType, width: sourceWidth, height: sourceHeight, sourceWidth, sourceHeight, encoding, reason,
+  });
+  if (level > 0) {
+    const longEdge = Math.max(sourceWidth, sourceHeight);
+    const edge = Math.max(1, Math.min(referenceImageShrinkEdges[Math.min(level, referenceImageShrinkEdges.length) - 1]!, Math.floor(longEdge * 0.75 ** level)));
+    const format = lowDetail ? "png" : alpha ? "webp" : "jpeg";
+    return compressReferenceImage(source, sourceWidth, sourceHeight, format, "http413", signal, { edge, quality: 88 });
+  }
+  if (!referenceTranscodableMimes.has(sourceMimeType) && source.byteLength <= referenceImageCapBytes) return keep("efficient");
+  if (lowDetail) {
+    try {
+      const lossless = await encodeReferenceImage(source, "webp", { lossless: true });
+      signal?.throwIfAborted();
+      if (lossless.byteLength <= referenceImageCapBytes && (source.byteLength > referenceImageCapBytes || lossless.byteLength < source.byteLength)) {
+        return reencoded(lossless, "image/webp", "webp", "reencode");
+      }
+    } catch { signal?.throwIfAborted(); }
+    if (source.byteLength <= referenceImageCapBytes) return keep("efficient");
+    return compressReferenceImage(source, sourceWidth, sourceHeight, "png", "sizeCap", signal);
+  }
+  if (alpha) {
+    const webp = await encodeReferenceImage(source, "webp", { quality: referenceImageQuality });
+    signal?.throwIfAborted();
+    if (webp.byteLength <= referenceImageCapBytes && (source.byteLength > referenceImageCapBytes || webp.byteLength < source.byteLength)) {
+      return reencoded(webp, "image/webp", "webp", "reencode");
+    }
+    if (source.byteLength <= referenceImageCapBytes) return keep("efficient");
+    return compressReferenceImage(source, sourceWidth, sourceHeight, "webp", "sizeCap", signal);
+  }
+  const jpeg = await encodeReferenceImage(source, "jpeg", { quality: referenceImageQuality });
+  signal?.throwIfAborted();
+  if (jpeg.byteLength <= referenceImageCapBytes && jpeg.byteLength < source.byteLength) return reencoded(jpeg, "image/jpeg", "jpeg", "reencode");
+  if (source.byteLength <= referenceImageCapBytes) return keep("efficient");
+  return compressReferenceImage(source, sourceWidth, sourceHeight, "jpeg", "sizeCap", signal);
+}
+
+async function readReferenceWithEvidence(
+  cwd: string,
+  reference: MediaReference,
+  mediaType: string,
+  signal: AbortSignal | undefined,
+  evidence: DerivedReferenceEvidence[] | undefined,
+  shrink: boolean,
+  scope?: string,
+): Promise<Extract<MediaInput, { type: "base64" }>> {
   signal?.throwIfAborted();
   const { path } = await resolveWorkspacePath(cwd, reference.path);
   const info = await stat(path);
@@ -141,7 +321,27 @@ export async function readReference(cwd: string, reference: MediaReference, medi
   if (!bytes.length || bytes.length > maxMediaSize) invalid("参考媒体为空或超过 100 MB");
   const mimeType = detectMimeType(bytes, reference.mimeType);
   if (!mimeType.startsWith(`${mediaType}/`)) invalid(t`参考媒体类型须为 ${mediaType}`);
-  return { type: "base64", data: bytes.toString("base64"), mimeType, name: reference.path };
+  if (mediaType !== "image") return { type: "base64", data: bytes.toString("base64"), mimeType, name: reference.path };
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const derived = await deriveReferenceImage(bytes, mimeType, shrink && scope ? referenceShrinkLevel(scope, sha256) : 0, signal);
+  signal?.throwIfAborted();
+  evidence?.push({
+    path: reference.path, sha256, mimeType: derived.mimeType, width: derived.width, height: derived.height,
+    fileBytes: derived.bytes.byteLength, base64Bytes: inlineBase64Bytes(derived.bytes.byteLength),
+    sourceMimeType: mimeType, sourceWidth: derived.sourceWidth, sourceHeight: derived.sourceHeight, sourceBytes: bytes.byteLength,
+    encoding: derived.encoding, reason: derived.reason,
+  });
+  return { type: "base64", data: Buffer.from(derived.bytes).toString("base64"), mimeType: derived.mimeType, name: reference.path };
+}
+
+/** 生成参考版：读原图后在请求内派生传输字节（内存中，不落盘、不登记素材）；原图路径与身份不变。 */
+export async function readReference(cwd: string, reference: MediaReference, mediaType: string, signal?: AbortSignal): Promise<Extract<MediaInput, { type: "base64" }>> {
+  return readReferenceWithEvidence(cwd, reference, mediaType, signal, undefined, false);
+}
+
+function generationReferenceReader(evidence: DerivedReferenceEvidence[], scope: string) {
+  return (cwd: string, reference: MediaReference, mediaType: string, signal?: AbortSignal) =>
+    readReferenceWithEvidence(cwd, reference, mediaType, signal, evidence, true, scope);
 }
 
 type PreparedAsset =
@@ -195,6 +395,22 @@ function expectedResolution(resolution: string | undefined): ExpectedResolution 
   return undefined;
 }
 
+// ACT: 未声明 imageSizes 的图片模型不会把 WIDTHxHEIGHT 当成精确像素合同；旧节点残留尺寸只能记警告，不能把已生成成功的图判失败。
+async function imagePixelSizeIsExactContract(request: MediaGenerationRequest) {
+  const size = typeof request.size === "string" ? request.size.trim() : "";
+  if (!size || !/^(\d{2,5})\s*[x×]\s*(\d{2,5})$/i.test(size)) return true;
+  const providerId = typeof request.providerId === "string" ? request.providerId.trim() : "";
+  const modelId = typeof request.modelId === "string" ? request.modelId.trim() : "";
+  if (!providerId || !modelId) return true;
+  try {
+    const provider = await getMediaProvider(providerId);
+    const model = provider.models.find(item => item.id === modelId && item.type === "image");
+    return Array.isArray(model?.imageSizes) && model.imageSizes.length > 0;
+  } catch {
+    return true;
+  }
+}
+
 function qualityFailure(message: string): never {
   throw Object.assign(new Error(message), { failureType: "quality" as const });
 }
@@ -205,13 +421,21 @@ async function prepareAsset(
   partDirectory: string,
   checkpointKey: string,
   signal?: AbortSignal,
-  refreshUrl?: () => Promise<string | null>,
+  refreshAsset?: () => Promise<{ url: string; headers?: Record<string, string> } | null>,
 ): Promise<PreparedAsset> {
   if (!asset || asset.mediaType !== mediaType) qualityFailure("供应商返回的媒体类型不正确");
   if (asset.type === "url") {
     if (!/^https?:\/\//i.test(asset.url)) qualityFailure("生成结果必须使用 HTTP 或 HTTPS 地址");
-    const downloaded = await downloadAssetToPart({ url: asset.url, partDirectory, checkpointKey, maxBytes: maxMediaSize, signal, refreshUrl });
+    const downloaded = await downloadAssetToPart({
+      url: asset.url, partDirectory, checkpointKey, maxBytes: maxMediaSize, signal,
+      ...(asset.downloadHeaders ? { headers: asset.downloadHeaders } : {}),
+      ...(refreshAsset ? { refreshAsset } : {}),
+    });
     try {
+      // ACT: 下载响应为空不是“生成文件已损坏”的终态证据；保留原订单，下一次按原句柄重新查询和下载。
+      if (downloaded.bytes === 0) {
+        throw Object.assign(new Error("生成文件下载内容为空，保留原订单稍后重试"), { failureType: "networkError" as const });
+      }
       const responseMimeType = downloaded.mimeType.split(";")[0].trim().toLowerCase();
       const fallback = responseMimeType && responseMimeType !== "application/octet-stream" ? downloaded.mimeType : asset.mimeType ?? "";
       const mimeType = detectMimeType(await readFileHeader(downloaded.partPath), fallback);
@@ -242,19 +466,22 @@ async function prepareAsset(
 async function prepareRequest<T>(directory: string | undefined, mediaType: "image" | "video", request: MediaGenerationRequest & { modelId: string },
   read: (cwd: string, reference: MediaReference, type: string, signal?: AbortSignal) => Promise<T>, signal?: AbortSignal,
   options: { parallelReferences?: boolean } = {}) {
-  // ACT: 引用映射对所有适配器下传；不支持的适配器由 validateReferenceMedia 在提交前拒绝，不再静默丢弃。
-  const referenceOrder = mediaType === "video" ? request.referenceOrder : undefined;
+  // ACT: 图片与视频都保留引用映射；普通参考图不依赖 {{ref N}} 方言，只有实际使用专用标记时才检查支持。
+  const referenceOrder = request.referenceOrder;
   if (referenceOrder) {
     const media = { image: request.images, video: request.videos, audio: request.audios };
     for (const [index, reference] of referenceOrder.entries()) {
+      if (mediaType === "image" && reference.type !== "image") {
+        invalid(`图片生成不支持 ${reference.type} 引用，请只保留 images 与图片引用顺序`);
+      }
       const available = reference.type === "text" || ("index" in reference
         ? Number.isSafeInteger(reference.index) && reference.index >= 0 && !!media[reference.type]?.[reference.index]
         : !!request[reference.type]);
       if (!available) invalid(`参考 ${index + 1} 指向的素材不存在，请重新选择引用`);
     }
-    for (const match of request.prompt.matchAll(/\{\{ref (\d+)\}\}/g)) {
-      if (!referenceOrder[Number(match[1]) - 1]) invalid(`引用标记 ${match[0]} 没有对应素材，请重新选择引用`);
-    }
+  }
+  for (const match of request.prompt.matchAll(/\{\{ref (\d+)\}\}/g)) {
+    if (!referenceOrder?.[Number(match[1]) - 1]) invalid(`引用标记 ${match[0]} 没有对应素材，请重新选择引用`);
   }
   const references = async (items: MediaReference[] | undefined, type: string) => {
     if (!items?.length) return items ? [] : undefined;
@@ -278,7 +505,10 @@ async function prepareRequest<T>(directory: string | undefined, mediaType: "imag
     return result;
   };
   const images = await references(request.images, "image");
-  if (mediaType === "image") return { type: "image" as const, model: request.modelId, prompt: request.prompt, images, ratio: request.ratio, size: request.size, other: request.other, adapter: request.adapter };
+  if (mediaType === "image") return {
+    type: "image" as const, model: request.modelId, prompt: request.prompt, images, ratio: request.ratio, size: request.size, other: request.other, adapter: request.adapter,
+    ...(referenceOrder ? { referenceOrder } : {}),
+  };
   return {
     type: "video" as const, model: request.modelId, prompt: request.prompt, images, other: request.other, adapter: request.adapter,
     ...(request.promptLocked ? { promptLocked: true } : {}),
@@ -367,7 +597,7 @@ async function attachModelAdapter<T extends MediaGenerationRequest>(request: T &
   return { ...request, adapter };
 }
 
-export async function resolveMediaRequestWithFallback<T extends MediaGenerationRequest>(request: T, mediaType: "image" | "video") {
+async function resolveMediaRequestWithFallbackImpl<T extends MediaGenerationRequest>(request: T, mediaType: "image" | "video") {
   if (request.providerId || request.modelId) return attachModelAdapter(resolveMediaRequest(request, mediaType), mediaType);
   const selected = record(record(conf.get("settings", {}).mediaModelPreference)[mediaType]);
   if (selected.providerId || selected.modelId) {
@@ -431,7 +661,7 @@ export async function enhanceContextIr(cwd: string, request: MediaGenerationRequ
   if (!enhancer) return { status: "disabled" };
   // ACT: 与第一次授权前复用同一个 provider 纯预检；必须在读取媒体和 enhancer.run 网络请求之前再执行一次。
   enhancer.validate(contextIrCheck(request, sourceRatio));
-  const prepared = await prepareRequest(directory, "video", request, readReference, signal);
+  const prepared = await prepareRequest(directory, "video", request, generationReferenceReader([], referenceShrinkScope(directory, request.providerId, request.modelId)), signal);
   const { type: _type, ...videoRequest } = prepared;
   try {
     const outcome = await enhancer.run(videoRequest as VideoRequest);
@@ -459,7 +689,7 @@ export async function getMediaPrice(directory: string | undefined, mediaType: "i
   try {
     const validation = await validateReferenceMedia(directory, mediaType, request, combined);
     if (validation.issues.length) {
-      throw Object.assign(new Error("参考媒体不符合目标模型要求"), { status: 400, data: { issues: validation.issues } });
+      throw Object.assign(new Error(referenceMediaValidationMessage(validation.issues)), { status: 400, data: { issues: validation.issues } });
     }
     const { providerId, modelId } = validation.request;
     if (!providerId || !modelId) invalid("所选媒体模型不存在或类型不匹配，请重新选择");
@@ -512,6 +742,7 @@ async function writeGeneratedAssets(
   const result: GeneratedMedia[] = [];
   const output = await resolveWorkspacePath(directory, outputDirectory, true);
   const partDirectory = join(output.path, ".parts");
+  const exactPixelSize = mediaType === "image" ? await imagePixelSizeIsExactContract(request) : true;
   try {
     for (const [index, asset] of assets.entries()) {
       signal?.throwIfAborted();
@@ -521,12 +752,13 @@ async function writeGeneratedAssets(
       const prepared = await prepareAsset(asset, mediaType, partDirectory, checkpointKey, signal,
         options.refreshAsset ? async () => {
           const next = await options.refreshAsset!(index);
-          return next && next.type === "url" ? next.url : null;
+          return next && next.type === "url" ? { url: next.url, ...(next.downloadHeaders ? { headers: next.downloadHeaders } : {}) } : null;
         } : undefined);
       signal?.throwIfAborted();
       const file = join(outputDirectory, timestampName(mediaType, mediaExtensions[prepared.mimeType]));
       await mkdir(output.path, { recursive: true });
-      const { path } = await resolveWorkspacePath(directory, file);
+      // 新产物文件此刻尚不存在（父目录已 mkdir），解析写路径必须允许缺失。
+      const { path } = await resolveWorkspacePath(directory, file, true);
       const release = lockWorkspaceFiles([path]);
       try {
         signal?.throwIfAborted();
@@ -549,7 +781,8 @@ async function writeGeneratedAssets(
             const expected = expectedResolution(request.size);
             if (expected && "width" in expected
               && (Math.abs(metadata.width - expected.width) > 2 || Math.abs(metadata.height - expected.height) > 2)) {
-              qualityFailure(`生成图片尺寸为 ${metadata.width}x${metadata.height}，请求为 ${expected.width}x${expected.height}`);
+              if (exactPixelSize) qualityFailure(`生成图片尺寸为 ${metadata.width}x${metadata.height}，请求为 ${expected.width}x${expected.height}`);
+              else warnings.push(`请求尺寸 ${request.size}，实际产物为 ${metadata.width}x${metadata.height}；当前模型未声明该像素尺寸，已按真实宽高记录`);
             }
             if (expected && "shortEdge" in expected && Math.abs(Math.min(metadata.width, metadata.height) - expected.shortEdge) > 2) {
               warnings.push(`请求尺寸档位 ${request.size}，实际产物为 ${metadata.width}x${metadata.height}；档位由供应商解释，已按真实宽高记录`);
@@ -647,6 +880,10 @@ async function writeGeneratedAssets(
             if (current.displayAspectRatioValue === undefined) {
               warnings.push(`ffprobe 未返回可用的 SAR/DAR，画幅比例未确认（实际 ${current.width}x${current.height}${request.ratio ? `，请求 ${request.ratio}` : ""}）`);
             }
+            // ACT: generateAudio=true 同样是交付合同；缺音轨要留痕，不能把静音产物当成功交付。
+            if (request.generateAudio === true && current.audioStreams.length === 0) {
+              warnings.push("请求生成有声视频，但产物没有音轨；已保留产物，请人工确认或重新生成");
+            }
           }
           if (request.duration && current.duration) {
             const delta = Math.abs(current.duration - request.duration);
@@ -672,8 +909,9 @@ async function writeGeneratedAssets(
             console.warn("[媒体生成] 黑帧抽检失败，已跳过：", error instanceof Error ? error.message : String(error));
           }
         }
+        const artifactSha256 = createHash("sha256").update(await readFile(join(directory, deliveredRelativePath))).digest("hex");
         const generatedMedia: GeneratedMedia & GeneratedVideoContract = {
-          path: deliveredRelativePath, mimeType: prepared.mimeType, mediaType,
+          path: deliveredRelativePath, mimeType: prepared.mimeType, mediaType, sha256: artifactSha256,
           ...(deliveredProbe?.available && deliveredProbe.duration ? { durationSeconds: deliveredProbe.duration } : {}),
           ...(deliveredProbe?.available && deliveredProbe.width ? { width: deliveredProbe.width } : imageWidth ? { width: imageWidth } : {}),
           ...(deliveredProbe?.available && deliveredProbe.height ? { height: deliveredProbe.height } : imageHeight ? { height: imageHeight } : {}),
@@ -682,7 +920,11 @@ async function writeGeneratedAssets(
             ...(request.duration ? { requestedDurationSeconds: request.duration } : {}),
             ...(deliveredProbe?.available && !deliveredProbe.degraded ? {
               hasAudio: deliveredProbe.audioStreams.length > 0,
-              ...(request.generateAudio === false ? { audioVerified: deliveredProbe.audioStreams.length === 0 } : {}),
+              ...(typeof request.generateAudio === "boolean" ? {
+                audioVerified: request.generateAudio
+                  ? deliveredProbe.audioStreams.length > 0
+                  : deliveredProbe.audioStreams.length === 0,
+              } : {}),
               ...(deliveredProbe.duration ? { sourceDurationSeconds: deliveredProbe.duration } : {}),
               ...(deliveredProbe.sampleAspectRatio ? { sampleAspectRatio: deliveredProbe.sampleAspectRatio } : {}),
               ...(deliveredProbe.displayAspectRatio ? { displayAspectRatio: deliveredProbe.displayAspectRatio } : {}),
@@ -718,11 +960,39 @@ async function writeGeneratedAssets(
 }
 
 export type MediaGenerationStart =
-  | { kind: "completed"; result: GeneratedMedia[] }
-  | { kind: "pending"; providerJobId: string; providerId: string; modelId: string };
+  | { kind: "completed"; result: GeneratedMedia[]; evidence?: MediaGenerationEvidence }
+  | { kind: "pending"; providerJobId: string; providerId: string; modelId: string; evidence?: MediaGenerationEvidence };
+
+type ProviderRequestObserver = { requestEvidence?: () => ProviderRequestEvidence };
+
+function providerRequestEvidence(provider: unknown): ProviderRequestEvidence | undefined {
+  try {
+    const value = (provider as ProviderRequestObserver | undefined)?.requestEvidence?.();
+    if (value && typeof value.requests === "number" && Array.isArray(value.requestBodyBytes) && Array.isArray(value.responses)) return value;
+  } catch { /* ACT: 证据观测失败不能影响生成结果。 */ }
+  return undefined;
+}
+
+function mediaGenerationEvidence(references: DerivedReferenceEvidence[], provider: unknown): MediaGenerationEvidence | undefined {
+  const request = providerRequestEvidence(provider);
+  if (!references.length && !request) return undefined;
+  return { references: references.map(item => ({ ...item })), ...(request ? { request } : {}) };
+}
+
+function referenceErrorStatus(error: unknown): number | undefined {
+  const record = error && (typeof error === "object" || typeof error === "function") ? error as { status?: unknown; statusCode?: unknown } : undefined;
+  for (const value of [record?.status, record?.statusCode]) {
+    const status = Number(value);
+    if (Number.isInteger(status) && status >= 400 && status < 600) return status;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const matched = /(?:^|[^A-Za-z0-9])HTTP\s*[:：]?\s*([45]\d\d)\b/i.exec(message);
+  return matched ? Number(matched[1]) : undefined;
+}
 
 export type MediaJobPollResult =
-  | { status: "pending" | "started" | "attempt_failed"; error?: string }
+  | { status: "pending" | "started"; error?: string }
+  | { status: "attempt_failed"; error?: string; retryAfterMs?: number }
   | { status: "succeeded"; result: GeneratedMedia[] }
   | { status: "failed"; error: string };
 
@@ -736,32 +1006,74 @@ export async function beginMediaGeneration(
   request: MediaGenerationRequest,
   signal?: AbortSignal,
 ): Promise<MediaGenerationStart> {
-  signal?.throwIfAborted();
-  if (!request.prompt.trim()) invalid("请输入生成提示词");
-  const resolved = await resolveMediaRequestWithFallback(request, mediaType);
-  // ACT: 直接调用方可能绕过模型解析；在创建供应商计费任务之前再确认一次 adapter。
-  const submission = await attachModelAdapter(resolved, mediaType);
-  const directory = await realpath(cwd);
-  const outputDirectory = submission.outputDirectory ?? "assets/generated";
-  await resolveWorkspacePath(directory, outputDirectory, true);
-  const provider = await configuredProvider(submission, mediaType, signal, directory);
-  const generate = mediaType === "image" ? provider.generateImage : provider.generateVideo;
-  if (typeof generate !== "function") invalid(t`此供应商不支持${translateMessage({ image: "图片", video: "视频" }[mediaType])}生成`);
-  const rules = Array.isArray(provider.rules) ? provider.rules : [];
-  if (rules.some(rule => rule.field === "apiKey") && (typeof provider.config.apiKey !== "string" || !provider.config.apiKey.trim())) invalid("请先在媒体模型设置中配置供应商 API Key");
-  const prepared = await prepareRequest(directory, mediaType, submission, readReference, signal);
-  signal?.throwIfAborted();
-  const finish = beginGeneration(provider);
+  // ACT: 供应商适配器可能在发出 HTTP 请求前就抛本地参数校验；把“是否真的发出过请求”带回任务层，
+  // 任务层才能把未受理的失败记为 failed（可重试），而不是 unknown（要求对账、阻塞同槽重试）。
+  let provider: Awaited<ReturnType<typeof configuredProvider>> | undefined;
+  let referenceScope: string | undefined;
+  const references: DerivedReferenceEvidence[] = [];
   try {
     signal?.throwIfAborted();
-    const { type, ...parameters } = prepared;
-    const assets = type === "image" ? await provider.generateImage!(parameters as ImageRequest) : await provider.generateVideo!(parameters as VideoRequest);
-    if (jobHandle(assets)) {
-      return { kind: "pending", providerJobId: assets.providerJobId.trim(), providerId: resolved.providerId, modelId: resolved.modelId };
+    if (!request.prompt.trim()) invalid("请输入生成提示词");
+    const resolved = await resolveMediaRequestWithFallbackImpl(request, mediaType);
+    // ACT: 直接调用方可能绕过模型解析；在创建供应商计费任务之前再确认一次 adapter。
+    const submission = await attachModelAdapter(resolved, mediaType);
+    const directory = await realpath(cwd);
+    const outputDirectory = submission.outputDirectory ?? "assets/generated";
+    await resolveWorkspacePath(directory, outputDirectory, true);
+    provider = await configuredProvider(submission, mediaType, signal, directory);
+    const generate = mediaType === "image" ? provider.generateImage : provider.generateVideo;
+    if (typeof generate !== "function") invalid(t`此供应商不支持${translateMessage({ image: "图片", video: "视频" }[mediaType])}生成`);
+    const rules = Array.isArray(provider.rules) ? provider.rules : [];
+    if (rules.some(rule => rule.field === "apiKey") && (typeof provider.config.apiKey !== "string" || !provider.config.apiKey.trim())) invalid("请先在媒体模型设置中配置供应商 API Key");
+    referenceScope = referenceShrinkScope(directory, submission.providerId, submission.modelId);
+    const prepared = await prepareRequest(directory, mediaType, submission, generationReferenceReader(references, referenceScope), signal);
+    signal?.throwIfAborted();
+    const finish = beginGeneration(provider);
+    try {
+      signal?.throwIfAborted();
+      const { type, ...parameters } = prepared;
+      const assets = type === "image" ? await provider.generateImage!(parameters as ImageRequest) : await provider.generateVideo!(parameters as VideoRequest);
+      const evidence = mediaGenerationEvidence(references, provider);
+      if (referenceScope) clearReferenceShrink(referenceScope, references.map(item => item.sha256));
+      if (jobHandle(assets)) {
+        return { kind: "pending", providerJobId: assets.providerJobId.trim(), providerId: resolved.providerId, modelId: resolved.modelId, ...(evidence ? { evidence } : {}) };
+      }
+      if (!Array.isArray(assets) || !assets.length) invalid("供应商未返回生成结果");
+      try {
+        return { kind: "completed", result: await writeGeneratedAssets(directory, outputDirectory, mediaType, assets, resolved, signal), ...(evidence ? { evidence } : {}) };
+      } catch (error) {
+        // ACT: 供应商已返回结果后的下载/落盘失败属于产物阶段，不能进入创建拒绝分类器而被当成未受理。
+        if (error && (typeof error === "object" || typeof error === "function")) {
+          Object.assign(error as Record<string, unknown>, { mediaOutputStage: true });
+        }
+        throw error;
+      }
+    } finally { finish(); }
+  } catch (error) {
+    const evidence = mediaGenerationEvidence(references, provider);
+    const status = referenceErrorStatus(error) ?? evidence?.request?.responses?.find(item => item.status >= 400)?.status;
+    if (status === 413) {
+      if (error && (typeof error === "object" || typeof error === "function")) {
+        const record = error as { status?: unknown; message?: unknown };
+        if (record.status === undefined) Object.assign(error, { status: 413 });
+        if (references.length && referenceScope) {
+          rememberReferenceShrink(referenceScope, references.map(item => item.sha256));
+          const message = error instanceof Error ? error.message : typeof record.message === "string" ? record.message : "";
+          if (message && !message.includes("可修正后重试")) {
+            const next = `${message}；参考图请求体过大（HTTP 413），可修正后重试：同一原图下一次会自动改用更小的生成参考版，无需更换原图或重新登记素材`;
+            if (error instanceof Error) error.message = next;
+            else record.message = next;
+          }
+        }
+      }
     }
-    if (!Array.isArray(assets) || !assets.length) invalid("供应商未返回生成结果");
-    return { kind: "completed", result: await writeGeneratedAssets(directory, outputDirectory, mediaType, assets, resolved, signal) };
-  } finally { finish(); }
+    if (error && (typeof error === "object" || typeof error === "function")) {
+      if (evidence) Object.assign(error as Record<string, unknown>, { evidence });
+      const attempted = (provider as { submissionAttempts?: () => boolean } | undefined)?.submissionAttempts?.() === true;
+      Object.assign(error as Record<string, unknown>, { mediaSubmissionAttempted: attempted });
+    }
+    throw error;
+  }
 }
 
 const providerJobQueryTimeout = 20000;
@@ -796,12 +1108,16 @@ export async function pollMediaJob(
       if (latest.status !== "succeeded" || !Array.isArray(latest.assets)) return null;
       return latest.assets[index] ?? null;
     };
-    return { status: "succeeded", result: await writeGeneratedAssets(directory, outputDirectory ?? "assets/generated", mediaType, status.assets, request, signal, {
+    return { status: "succeeded", result: await writeGeneratedAssets(directory, outputDirectory ?? "assets/generated", mediaType, status.assets, { ...request, providerId: job.providerId, modelId: job.modelId }, signal, {
       checkpointPrefix: `job:${job.providerJobId}`,
       refreshAsset,
     }) };
   }
   if (status.status === "failed") return { status: "failed", error: status.error?.trim() || "供应商任务失败" };
+  // ACT: 适配器给的 Retry-After 必须原样带回宿主；丢掉就只能按默认 30s 退避，仍会被限流。
+  if (status.status === "attempt_failed") {
+    return { status: "attempt_failed", error: status.error, ...(status.retryAfterMs !== undefined ? { retryAfterMs: status.retryAfterMs } : {}) };
+  }
   return { status: status.status, error: status.error };
 }
 
@@ -833,3 +1149,10 @@ export async function generateMedia(
   }
   throw new Error("供应商任务轮询超时，请稍后重试");
 }
+
+// ACT: 回退解析实现在本文件，但对外经 requestPolicy 导出，避免 validateReferenceMedia 反向导入本模块。
+registerRequestPolicyFallbackHost({
+  resolveFallback: <T extends { providerId?: string; modelId?: string }>(request: T, mediaType: "image" | "video") =>
+    resolveMediaRequestWithFallbackImpl(request as unknown as MediaGenerationRequest, mediaType) as unknown as Promise<T & { providerId: string; modelId: string }>,
+});
+export { resolveMediaRequestWithFallback } from "@/utils/media/requestPolicy";

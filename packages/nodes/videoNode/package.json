@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./videoActions": "./src/components/videoActions.vue",
+    "./shotContinuation": "./src/components/shotContinuation.vue",
     "./videoPlayer": "./src/components/videoPlayer.vue"
   },
   "scripts": {

@@ -3,7 +3,7 @@ import type { AgentToolCall } from "@easyvideogen/server/agent/types";
 export const mediaToolNames = new Set(["generateImage", "generateVideo", "generateMediaBatch"]);
 export const mediaQualityWarningPattern = /(?:质量提示|警告)[：:]/;
 
-export type ToolOutcome = "success" | "partial" | "failed" | "running" | "interrupted" | "waiting" | "canceled" | "unknown" | "blocked";
+export type ToolOutcome = "success" | "partial" | "pending" | "failed" | "running" | "interrupted" | "waiting" | "canceled" | "unknown" | "blocked";
 
 function blockedOutcome(reason: string): ToolOutcome {
   if (reason === "confirmationPending" || reason === "confirmationRequired") return "waiting";
@@ -46,6 +46,8 @@ export function toolOutcome(attempt: AgentToolCall): ToolOutcome {
   if (media) {
     if (media.state === "generated") return "success";
     if (media.state === "partial") return "partial";
+    // ACT: 仍有条目在生成时提示去任务中心查看，不能给“可以重试”的建议。
+    if (media.state === "pending") return "pending";
     if (media.state === "waitingConfirmation") return "waiting";
     if (media.state === "confirmationRejected" || media.state === "canceled") return "canceled";
     if (media.state === "unknown") return "unknown";

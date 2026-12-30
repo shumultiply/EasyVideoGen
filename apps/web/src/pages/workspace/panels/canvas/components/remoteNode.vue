@@ -48,7 +48,7 @@ async function retry() {
 <style scoped lang="scss">
 .remoteNodeState {
   width: 320px;
-  &.failed { border-color: var(--el-color-danger); }
+  &.failed { border-color: var(--el-color-warning); }
   .stateHeader {
     display: flex;
     align-items: center;
@@ -60,7 +60,7 @@ async function retry() {
       .el-button { width: 28px; height: 28px; margin: 0; padding: 0; }
     }
   }
-  &.failed .stateLabel { color: var(--el-color-danger); }
+  &.failed .stateLabel { color: var(--el-color-warning); }
   p { margin: 10px 0 0; font-size: 12px; color: var(--el-text-color-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 </style>

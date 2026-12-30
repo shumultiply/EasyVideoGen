@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Usage } from "@earendil-works/pi-ai";
 import { createTeamA2aClient, SendMessageRequest, GetTaskRequest, CancelTaskRequest, TaskState, Role, type Message, type Task, type Artifact } from "@easyvideogen/teams-scaffold/a2a";
 import { emptyUsage, type SubAgentResult } from "@/agent/runtime/subAgent";
+import { assertGrantAllowsRemoteSend, type AgentTaskGrant } from "@/agent/runtime/authorization";
 import { getRemoteTeam } from "@/utils/teams";
 
 export async function runRemoteTeam(options: {
@@ -10,6 +11,10 @@ export async function runRemoteTeam(options: {
   task: string;
   taskId?: string;
   contextId?: string;
+  /** 当前执行者授权：任务文本会离开本机，发往目的地前必须核对 externalSend 与 remoteDestinations。 */
+  grant: AgentTaskGrant;
+  /** 已配置并获准的远端目的地（cardUrl）；必须与当前远端团队一致。 */
+  destination: string;
   signal?: AbortSignal;
   onProgress?: (text: string) => void;
 }): Promise<{ result: SubAgentResult; usage: Usage }> {
@@ -83,9 +88,12 @@ export async function runRemoteTeam(options: {
 
   try {
     signal?.throwIfAborted();
+    // ACT: 远端调用是真实外发；在建立连接、发送任务文本前先复核能力与目的地白名单。
+    assertGrantAllowsRemoteSend(options.grant, options.destination);
     const remote = getRemoteTeam(name);
     if (!remote) throw new Error(t`远端团队 ${name} 不存在`);
     if (!remote.enabled) throw new Error(t`远端团队 ${name} 已禁用`);
+    if (remote.cardUrl !== options.destination) throw new Error(t`远端团队 ${name} 的目的地与授权目的地不一致，已拒绝发送`);
     client = await createTeamA2aClient({
       url: remote.cardUrl, token: remote.token,
       fetch: ((input, init) => fetch(input, { ...init, signal: init?.signal ?? signal })) as typeof fetch,

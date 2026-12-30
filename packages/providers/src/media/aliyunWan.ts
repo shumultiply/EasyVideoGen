@@ -9,8 +9,15 @@ const rules = [
 ];
 
 const baseUrl = "https://dashscope.aliyuncs.com";
-const pollInterval = 5000;
 const taskTimeout = 20 * 60 * 1000;
+
+function retryAfterMsOf(response: Response) {
+  const value = response.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
 
 const modelLimits: Record<string, { duration: [number, number]; resolutions: string[]; ratios: string[]; defaultRatio: string }> = {
   "wan3.0-video": {
@@ -51,12 +58,23 @@ function limitsFor(model: string) {
 }
 
 type ReferencedVideoRequest = VideoRequest & {
-  referenceOrder?: ({ type: "image" | "video" | "audio"; index: number } | { type: "firstFrame" | "lastFrame" | "text" })[];
+  referenceOrder?: ({ type: "image" | "video" | "audio"; index: number; subjectId?: string } | { type: "firstFrame" | "lastFrame" | "text" })[];
 };
 
+/** 还需要在最终正文补身份映射的角色图片槽位：正文已有同一行「图N + subjectId」映射时不再重复。 */
+function missingSubjectMappings(request: ReferencedVideoRequest) {
+  const lines = request.prompt.split(/\r?\n/);
+  return (request.referenceOrder ?? []).flatMap(reference => {
+    if (reference.type !== "image" || !reference.subjectId) return [];
+    const slot = reference.index + 1;
+    const mapped = lines.some(line => line.includes(reference.subjectId!) && (line.includes(`图${slot}`) || line.includes(`图片${slot}`)));
+    return mapped ? [] : [{ subjectId: reference.subjectId, slot }];
+  });
+}
+
 // ACT: Wan 官方提示词用「图N/视频N/音频N」指代素材；与 Seedance 的「图片N」不同，方言必须按供应商分支。
-function wanPrompt(request: ReferencedVideoRequest) {
-  return request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, number: string) => {
+export function wanPrompt(request: ReferencedVideoRequest) {
+  const prompt = request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, number: string) => {
     const reference = request.referenceOrder?.[Number(number) - 1];
     if (!reference) throw new Error(`引用标记 ${marker} 缺少素材映射，请更新视频节点或提供 referenceOrder`);
     if (reference.type === "text") return `参考 ${Number(number)}`;
@@ -70,10 +88,15 @@ function wanPrompt(request: ReferencedVideoRequest) {
     }
     return `${labels[reference.type]}${reference.index + 1}`;
   });
+  // ACT: 多人物身份映射必须进入 Wan 最终正文（「图N」指代），与 referenceOrder 的 subjectId→槽位一致。
+  const missing = missingSubjectMappings(request);
+  if (!missing.length) return prompt;
+  return `${prompt}\n\n角色身份映射：${missing.map(item => `${item.subjectId} 使用图${item.slot}`).join("；")}。`;
 }
 
 const successStates = new Set(["succeeded", "success", "succeed", "completed", "complete", "finished", "done"]);
-const failureStates = new Set(["failed", "failure", "error", "cancelled", "canceled", "expired", "timeout", "timedout", "rejected", "unknown"]);
+const failureStates = new Set(["failed", "failure", "error", "cancelled", "canceled", "expired", "timeout", "timedout", "rejected"]);
+const pendingStates = new Set(["pending", "queued", "submitted", "waiting", "created"]);
 
 function state(value: unknown): "success" | "failure" | "pending" {
   const status = String(value ?? "").trim().toLowerCase();
@@ -89,23 +112,6 @@ function extractUrl(input?: MediaInput): string {
   return "";
 }
 
-function wait(ms: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const abort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", abort, { once: true });
-  });
-}
 
 export default {
   id: "aliyunWan",
@@ -122,6 +128,7 @@ export default {
       adapter: { protocol: "dashscope.wan3.media.v1", prompt: "wan30", revision: 1 },
       mode: ["text", "singleImage", "startEndRequired", ["imageReference:10", "videoReference:5", "audioReference:5"]],
       audio: "optional",
+      disabledParams: ["negativePrompt"],
       ratios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
       durationResolutionMap: [
         { duration: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], resolution: ["480P", "720P", "1080P"] },
@@ -135,21 +142,22 @@ export default {
       label: "Wan 2.7 文生视频 (2-15 秒)",
       type: "video",
       adapter: { protocol: "dashscope.wan27.t2v.v1", prompt: "wan27T2v", revision: 1 },
-      // ACT: 2.7 支持独立音频输入；只有音频时也能提交，但由平台决定是否自动配乐/音效。
+      // ACT: 2.7 支持独立音频输入；未传 audio_url 时会自动配乐/音效，固定有声。
+      // 能力核对：https://help.aliyun.com/zh/model-studio/text-to-video-api-reference（2026-12-20）
       mode: ["text", ["audioReference:1"]],
-      audio: "optional",
+      audio: true,
       ratios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
       durationResolutionMap: [
         { duration: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], resolution: ["720P", "1080P"] },
       ],
-      // ACT: 2.7 可有平台自动配乐/音效，不能宣称默认无声；generateAudio 仍没有对应请求字段。
+      // ACT: 官方没有音频开关，平台不向供应商发送 generateAudio；用户要无声只能后期去音轨。
       defaults: { duration: 5, resolution: "1080P", ratio: "16:9" },
-      disabledParams: ["generateAudio"],
       mismatchPolicy: "clamp",
     },
   ],
 
-  async generateVideo(this: ProviderContext<ProviderConfig<typeof rules>>, request: VideoRequest): Promise<MediaAsset[]> {
+  // ACT: 提交后立即返回供应商句柄，由宿主持久轮询（getJob）；进程重启不再丢失订单身份。
+  async generateVideo(this: ProviderContext<ProviderConfig<typeof rules>>, request: VideoRequest): Promise<ProviderJobHandle> {
     this.signal?.throwIfAborted();
     const apiKey = this.config.apiKey?.trim();
     if (!apiKey) throw new Error("请填写阿里云百炼 DashScope API Key（可与文本「阿里云百炼」使用同一把 Key）");
@@ -161,6 +169,9 @@ export default {
     }
     const limits = limitsFor(request.model);
     if (!limits) throw new Error(`不支持的 Wan 模型：${request.model}`);
+    if (adapter.protocol === "dashscope.wan3.media.v1" && request.negativePrompt?.trim()) {
+      throw new Error("wan3.0-video 不支持独立负向提示词；请改为正向描述或改用 wan2.7-t2v");
+    }
     const duration = request.duration ?? 5;
     if (duration < limits.duration[0] || duration > limits.duration[1]) {
       throw new Error(`Wan 模型 ${request.model} 的时长范围为 ${limits.duration[0]}-${limits.duration[1]} 秒`);
@@ -196,7 +207,7 @@ export default {
     } else if (adapter.protocol === "dashscope.wan27.t2v.v1") {
       // ACT: 2.7 独立协议：输入只接受文本与可选音频；图/视频参考和 wan3.0 不是同一协议。
       if (request.firstFrame || request.lastFrame || request.images?.length || request.videos?.length) {
-        throw new Error("wan2.7-t2v 不接受图片或视频参考素材；请改用 wan3.0-video 或删除参考素材");
+        throw new Error("wan2.7-t2v 不接受图片或视频参考素材；请改用 wan3.0-video，或由用户明确确认不使用参考素材后再生成。系统不会自动删除参考图");
       }
       if ((request.audios?.length ?? 0) > 1) throw new Error("wan2.7-t2v 只支持一个音频输入");
       input = {
@@ -223,33 +234,47 @@ export default {
     });
     if (!response.ok) {
       const detail = this.tool.errorMessage(await response.text());
-      throw new Error(`提交 Wan 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
+      const retryAfterMs = retryAfterMsOf(response);
+      throw Object.assign(new Error(`提交 Wan 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`), retryAfterMs !== undefined ? { retryAfterMs } : {});
     }
 
     const created = (await response.json()) as { output?: { task_id?: string }; task_id?: string };
     const taskId = created.output?.task_id ?? created.task_id;
     if (!taskId) throw new Error("阿里云 Wan 未返回任务 ID");
+    // ACT: 拿到供应商句柄立即交回任务层持久化，由宿主独立轮询；进程在轮询期间重启也能按句柄续查，
+    // 不会只剩 maybeSent 且无法对账。
+    return { providerJobId: String(taskId) };
+  },
 
-    const queryUrl = `${baseUrl}/api/v1/tasks/${encodeURIComponent(taskId)}`;
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < taskTimeout) {
-      await wait(pollInterval, signal);
-      signal.throwIfAborted();
-
-      const query = await this.tool.fetch(queryUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal });
-      if (!query.ok) continue;
-
-      const payload = (await query.json()) as Record<string, unknown>;
-      const output = (payload.output && typeof payload.output === "object" ? payload.output : {}) as Record<string, unknown>;
-      if (typeof output.video_url === "string" && output.video_url) {
-        return [{ mediaType: "video", type: "url", url: output.video_url }];
-      }
-      const status = output.task_status ?? payload.task_status;
-      if (state(status) === "failure") {
-        const detail = this.tool.errorMessage(output) || this.tool.errorMessage(payload);
-        throw new Error(`Wan 生成失败${detail ? `：${detail}` : ""}（生成成功后的视频链接仅 24 小时有效，请及时下载）`);
-      }
+  // ACT: 只读查询同一 Wan 任务；状态映射沿用同一套口径，链接 24 小时有效，宿主会立即下载。
+  async getJob(this: ProviderContext<ProviderConfig<typeof rules>>, request: ProviderJobRequest): Promise<ProviderJobResult> {
+    this.signal?.throwIfAborted();
+    const apiKey = this.config.apiKey?.trim();
+    if (!apiKey) throw new Error("请填写阿里云百炼 API Key");
+    const queryUrl = `${baseUrl}/api/v1/tasks/${encodeURIComponent(request.providerJobId)}`;
+    const query = await this.tool.fetch(queryUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal: this.signal });
+    if (!query.ok) {
+      const detail = this.tool.errorMessage(await query.text());
+      const message = `查询 Wan 视频任务失败（HTTP ${query.status}）${detail ? `：${detail}` : ""}`;
+      const retryAfterMs = retryAfterMsOf(query);
+      // 查询失败只说明暂未读到原订单，不证明订单失败；保留句柄继续退避查询。
+      return { status: "attempt_failed", error: message, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     }
-    throw new Error("Wan 生成超时，请稍后在阿里云百炼控制台查看任务结果");
+    const payload = (await query.json()) as Record<string, unknown>;
+    const output = (payload.output && typeof payload.output === "object" ? payload.output : {}) as Record<string, unknown>;
+    if (typeof output.video_url === "string" && output.video_url) {
+      return { status: "succeeded", assets: [{ mediaType: "video", type: "url", url: output.video_url }] };
+    }
+    const status = output.task_status ?? payload.task_status;
+    if (state(status) === "failure") {
+      const detail = this.tool.errorMessage(output) || this.tool.errorMessage(payload);
+      return { status: "failed", error: `Wan 生成失败${detail ? `：${detail}` : ""}（生成成功后的视频链接仅 24 小时有效，请及时下载）` };
+    }
+    if (state(status) === "success") return { status: "attempt_failed", error: "Wan 任务已完成但暂未返回视频地址" };
+    const text = String(status ?? "").trim().toLowerCase();
+    if (text === "running" || text === "processing" || text === "generating") return { status: "started" };
+    if (pendingStates.has(text)) return { status: "pending" };
+    // ACT: 未知/缺失状态可能仍已被平台受理，必须保留对账屏障，不能落成确定失败后允许新订单。
+    return { status: "attempt_failed", error: `Wan 返回未知任务状态：${text || "空"}` };
   },
 } satisfies ProviderDefinition<typeof rules>;

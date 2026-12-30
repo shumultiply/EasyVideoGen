@@ -18,7 +18,7 @@
         <div class="row">
           <el-button size="small" @click="openCreate">新建预设</el-button>
           <el-button size="small" :disabled="!selected" @click="openEdit">编辑</el-button>
-          <el-button size="small" type="danger" plain :disabled="!selected" @click="removeSelected">删除</el-button>
+          <el-button size="small" type="warning" plain :disabled="!selected" @click="removeSelected">删除</el-button>
         </div>
         <div class="row">
           <el-button size="small" :disabled="!selected" @click="publishToLibrary">发布到全局库</el-button>
@@ -75,6 +75,7 @@ import { nodeSkeleton, nodeTools, useNode, z, type NodeHandle } from "@easyvideo
 import { IconPalette } from "@tabler/icons-vue";
 import { ElButton, ElDialog, ElInput, ElMessage, ElMessageBox, ElOption, ElSelect, ElText } from "element-plus";
 import { isWorkspaceConflict, workspaceConflictMessage } from "@easyvideogen/node-shared/workspaceConflict";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 
 interface StylePreset {
   easyvideogenStyle?: boolean;
@@ -259,7 +260,7 @@ async function save() {
     await loadStyles();
     ElMessage.success("风格预设已保存");
   } catch (error) {
-    ElMessage.error((error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "保存风格预设失败");
+    ElMessage.warning(userFacingErrorMessage(error, "保存风格预设失败"));
   }
 }
 
@@ -276,7 +277,7 @@ async function removeSelected() {
     await loadStyles();
     ElMessage.success("风格预设已删除");
   } catch (error) {
-    ElMessage.error((error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "删除风格预设失败");
+    ElMessage.warning(userFacingErrorMessage(error, "删除风格预设失败"));
   }
 }
 
@@ -299,7 +300,7 @@ async function libraryRequest<T>(endpoint: string, method: "GET" | "POST" | "DEL
 }
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "操作失败";
+  return userFacingErrorMessage(error, "操作失败");
 }
 
 async function publishToLibrary() {
@@ -331,7 +332,7 @@ async function publishToLibrary() {
     });
     ElMessage.success("已发布到全局库");
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   }
 }
 
@@ -345,7 +346,7 @@ async function openImport() {
     importId.value = importItems.value[0]!.id;
     importVisible.value = true;
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   }
 }
 
@@ -360,7 +361,7 @@ async function confirmImport() {
     await loadStyles();
     ElMessage.success(`已导入风格预设「${imported.name}」`);
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     importBusy.value = false;
   }

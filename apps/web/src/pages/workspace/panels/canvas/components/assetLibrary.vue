@@ -33,7 +33,7 @@
         <span :title="previewAsset.name">{{ previewAsset.name }}</span>
         <el-button text :icon="IconX" aria-label="关闭音频预览" @click="previewAsset = undefined" />
       </div>
-      <el-alert v-if="previewError" :title="previewError" type="error" :closable="false" showIcon />
+      <el-alert v-if="previewError" :title="previewError" type="warning" :closable="false" showIcon />
       <audio v-else :key="previewAsset.url" :src="previewAsset.url" :aria-label="previewAsset.name" controls preload="metadata" @error="previewError = translate('音频无法播放，文件可能已损坏或当前浏览器不支持其编码。')" />
     </div>
   </el-card>
@@ -44,14 +44,14 @@
 
   <el-dialog :modelValue="previewAsset?.kind === 'video'" :title="previewAsset?.name" width="min(800px, calc(100vw - 32px))" alignCenter appendToBody destroyOnClose @update:modelValue="previewAsset = undefined">
     <div v-if="previewAsset?.kind === 'video'" class="assetPreview">
-      <el-alert v-if="previewError" :title="previewError" type="error" :closable="false" showIcon />
+      <el-alert v-if="previewError" :title="previewError" type="warning" :closable="false" showIcon />
       <video v-else :key="previewAsset.url" class="previewVideo" :src="previewAsset.url" :aria-label="previewAsset.name" controls playsinline preload="metadata" @error="previewError = translate('视频无法播放，文件可能已损坏或当前浏览器不支持其编码。')" />
     </div>
   </el-dialog>
 
   <el-dialog v-if="expanded" :modelValue="previewAsset?.kind === 'audio'" :title="previewAsset?.name" width="min(560px, calc(100vw - 32px))" alignCenter appendToBody destroyOnClose @update:modelValue="previewAsset = undefined">
     <div v-if="previewAsset?.kind === 'audio'" class="assetPreview">
-      <el-alert v-if="previewError" :title="previewError" type="error" :closable="false" showIcon />
+      <el-alert v-if="previewError" :title="previewError" type="warning" :closable="false" showIcon />
       <audio v-else :key="previewAsset.url" class="previewAudio" :src="previewAsset.url" :aria-label="previewAsset.name" controls preload="metadata" @error="previewError = translate('音频无法播放，文件可能已损坏或当前浏览器不支持其编码。')" />
     </div>
   </el-dialog>
@@ -269,7 +269,7 @@ async function loadEntries() {
 }
 
 function showError(error: unknown) {
-  ElMessage.error(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
+  ElMessage.warning(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
 }
 
 watch(visible, opened => {

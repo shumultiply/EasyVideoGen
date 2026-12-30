@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@easyvideogen/ffmpeg": "workspace:*",
+    "@easyvideogen/node-shared": "workspace:*",
     "zod": "^4.6.2"
   },
   "devDependencies": {

@@ -30,7 +30,7 @@
             </div>
             <div class="actionButtons">
               <el-button text size="small" :icon="IconEdit" :disabled="saving" :aria-label="`编辑模型 ${item.label}`" @click="editModel(index)">编辑</el-button>
-              <el-button text size="small" type="danger" :icon="IconTrash" :disabled="saving" :aria-label="`删除模型 ${item.label}`" @click="models.splice(index, 1)">删除</el-button>
+              <el-button text size="small" type="warning" :icon="IconTrash" :disabled="saving" :aria-label="`删除模型 ${item.label}`" @click="models.splice(index, 1)">删除</el-button>
             </div>
           </div>
           <div class="modelTags">
@@ -45,7 +45,7 @@
       </div>
     </div>
     <el-alert v-if="modelWarning" class="formError" :title="modelWarning" type="warning" :closable="false" showIcon />
-    <el-alert v-if="formError" class="formError" :title="formError" type="error" :closable="false" showIcon />
+    <el-alert v-if="formError" class="formError" :title="formError" type="warning" :closable="false" showIcon />
     <template #footer>
       <el-button :disabled="saving" @click="visible = false">取消</el-button>
       <el-button type="primary" :icon="IconDeviceFloppy" :loading="saving" :disabled="!formApi" @click="saveModels">保存</el-button>

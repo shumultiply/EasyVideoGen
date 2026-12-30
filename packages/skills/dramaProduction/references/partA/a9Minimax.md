@@ -6,7 +6,7 @@ MiniMax 的正文按 adapter 版本分派，不能共用一套外壳：
 - `MiniMax-Hailuo-2.3`：`minimax.v1`，text / singleImage；6s 支持 768P、1080P，10s 仅 768P。
 - `I2V-01-Director`：`minimax.v1`，only singleImage；6s、720P。
 
-最终正文由 `node:compileShotPrompt` 按 adapter.prompt 编译，不手写厂商协议。模型能力以 `listMediaModels` 与目标节点真实配置为准；本模板的数字只是常用档位。
+最终正文由共享编译器按 adapter.prompt 编译：直接向 `generateVideo` / `generateMediaBatch` 提交同一份 ShotIR 时由生成工具编译；需要文本节点复用、预览或同源正文时再用 `node:compileShotPrompt`，两者共用同一编译器。不手写厂商协议。模型能力以 `listMediaModels` 与目标节点真实配置为准；本模板的数字只是常用档位。
 
 #### A9.3.1 H3 基础模式（text / singleImage / startEndRequired）
 
@@ -28,7 +28,7 @@ non_diegetic_music: 1–3 句只有观众能听见的配乐；没有时写 N/A�
 - 运镜写成 `The camera pushes in at slow speed...` 这类自然语言，不写 `[Push in]`。
 - 说话人用稳定 `(S1)`、`(S2)`；对白只放 `<d>[语言] 原文</d>`，不改词、不翻译。
 - 首帧任务从画面已有信息开始，先锚定再写后续变化；首尾帧任务写中间运动路径，不重复两张静态图。
-- H3 官方未核实的 `generate_audio`、`watermark` 不写入正文，也不作为请求字段发送。
+- H3 官方支持 `generate_audio`（默认 `true`），是否出声由请求参数控制；除用户明确要求无声外按有声生成，声音与对白的正文写法仍按本节规范；`watermark` 不写正文。
 
 #### A9.3.2 H3 全参考模式（参考数组 mode）
 

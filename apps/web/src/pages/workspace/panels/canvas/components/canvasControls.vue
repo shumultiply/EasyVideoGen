@@ -75,7 +75,7 @@
           </el-button>
         </el-tooltip>
         <el-tooltip :showArrow="false"
-          content="缩放菜单（滚轮调整缩放）"
+          :content="zoomMenuHint"
           placement="top"
           :hideAfter="0"
           :enterable="false"
@@ -128,6 +128,7 @@ const props = defineProps<{
   directory: string | undefined;
   batchHistory: (action: () => Promise<void>) => Promise<void>;
   readOnly?: boolean;
+  zoomHint?: string;
 }>();
 const snapEnabled = defineModel<boolean>("snapEnabled", { required: true });
 const showEdges = defineModel<boolean>("showEdges", { required: true });
@@ -137,6 +138,7 @@ const zoomMenuVisible = ref(false);
 const flow = useVueFlow();
 const { viewport, zoomTo, zoomIn, zoomOut, fitView, getNodes, updateNode } = flow;
 const zoomPercent = computed(() => Math.round(viewport.value.zoom * 100));
+const zoomMenuHint = computed(() => `缩放菜单（${props.zoomHint || "滚轮调整缩放"}）`);
 const layoutSnapshot = ref<{ id: string; position: XYPosition }[]>();
 const undoPopoverVisible = ref(false);
 const arranging = ref(false);
@@ -183,7 +185,7 @@ async function arrangeNodes() {
       undoPopoverVisible.value = true;
     });
   } catch (error) {
-    if (!controller.signal.aborted) ElMessage.error(error instanceof Error ? error.message : "整理画布失败");
+    if (!controller.signal.aborted) ElMessage.warning(error instanceof Error ? error.message : "整理画布失败");
   } finally {
     arrangeController = undefined;
     arranging.value = false;
@@ -204,7 +206,7 @@ async function undoArrange() {
       undoPopoverVisible.value = false;
     });
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "撤销整理失败");
+    ElMessage.warning(error instanceof Error ? error.message : "撤销整理失败");
   }
 }
 </script>

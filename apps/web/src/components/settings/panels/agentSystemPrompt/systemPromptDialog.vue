@@ -2,7 +2,7 @@
   <el-dialog v-model="visible" title="Agent 系统提示词" width="min(960px, calc(100vw - 32px))" alignCenter appendToBody :closeOnClickModal="false" :closeOnPressEscape="!saving" :showClose="!saving">
     <div v-if="loading" class="loadState" role="status">正在读取系统提示词…</div>
     <div v-else-if="loadError" class="loadState">
-      <el-text type="danger" role="alert">{{ loadError }}</el-text>
+      <el-text type="warning" role="alert">{{ loadError }}</el-text>
       <el-button @click="loadPrompt">重试</el-button>
     </div>
     <div v-else class="promptEditor">
@@ -11,7 +11,7 @@
         <p v-pre>保留 {{tools}}、{{guidelines}}、{{environment}} 及相关条件块，以自动填入工具规则和运行环境。</p>
       </div>
       <el-input v-model="draft" class="promptInput" type="textarea" :maxlength="maxLength" showWordLimit resize="none" :disabled="saving" aria-label="Agent 系统提示词" />
-      <el-text v-if="saveError" type="danger" role="alert">{{ saveError }}</el-text>
+      <el-text v-if="saveError" type="warning" role="alert">{{ saveError }}</el-text>
     </div>
     <template #footer>
       <div class="dialogFooter">

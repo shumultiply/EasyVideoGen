@@ -26,7 +26,7 @@
         </button>
       </div>
 
-      <el-alert v-for="message in visibleLoadErrors" :key="message" class="loadError" :title="message" type="error" :closable="false" showIcon />
+      <el-alert v-for="message in visibleLoadErrors" :key="message" class="loadError" :title="message" type="warning" :closable="false" showIcon />
 
       <div class="pluginList" aria-label="已安装插件列表" :aria-busy="loading">
         <el-card v-for="plugin in visiblePlugins" :key="plugin.key" class="pluginCard" shadow="never" role="group" :aria-label="plugin.displayName">
@@ -44,7 +44,7 @@
             </div>
           </div>
           <p v-if="plugin.description" class="pluginDescription">{{ plugin.description }}</p>
-          <el-text v-if="plugin.loadError" type="danger" size="small">{{ plugin.loadError }}</el-text>
+          <el-text v-if="plugin.loadError" type="warning" size="small">{{ plugin.loadError }}</el-text>
           <div v-if="plugin.version || plugin.author" class="pluginMeta">
             <span v-if="plugin.author" class="pluginAuthor">{{ plugin.author }}</span>
             <span v-if="plugin.version" class="pluginVersion">v{{ plugin.version }}</span>
@@ -109,7 +109,7 @@
           <el-button :icon="IconFolderOpen" :disabled="importing" @click="importFileInput?.click()">选择文件</el-button>
           <el-button type="primary" :loading="importing" :disabled="!importFile || importing" @click="importFromFile">导入</el-button>
         </div>
-        <el-alert v-if="importError" class="importError" :title="importError" type="error" :closable="false" showIcon />
+        <el-alert v-if="importError" class="importError" :title="importError" type="warning" :closable="false" showIcon />
       </section>
       <section class="importSection">
         <h3>AI 生成</h3>
@@ -153,7 +153,7 @@ const pluginTypes = {
   skill: { label: "技能", path: "skills", icon: IconBook, tagType: "success" },
   tool: { label: "工具", path: "tools", icon: IconTool, tagType: "warning" },
   ext: { label: "文件扩展", path: "ext", icon: IconFileText, tagType: "info" },
-  agent: { label: "Agent", path: "agents", icon: IconSparkles2, tagType: "danger" },
+  agent: { label: "Agent", path: "agents", icon: IconSparkles2, tagType: "warning" },
 } as const;
 const sourceLabels: Record<PluginSource, string> = { builtin: "内置", file: "文件导入", ai: "AI 生成" };
 const sourceTagTypes: Record<PluginSource, "info" | "warning" | "success"> = { builtin: "info", file: "warning", ai: "success" };
@@ -324,7 +324,7 @@ async function importFromFile() {
   try {
     const name = await installPluginFile(type, file);
     const notice = importPolicyMessage(await applyImportPolicy(type, name, "file"));
-    if (notice.type === "error") ElMessage.error(notice.text);
+    if (notice.type === "error") ElMessage.warning(notice.text);
     else if (notice.type === "warning") ElMessage.warning(notice.text);
     else ElMessage.success(notice.text);
     await loadAll();
@@ -342,7 +342,7 @@ async function copyConvertPrompt() {
     await writeClipboardText(pluginConvertPrompt);
     ElMessage.success("提示词已复制，发给其他 AI 后按说明生成产物");
   } catch {
-    ElMessage.error("复制失败，请重试");
+    ElMessage.warning("复制失败，请重试");
   }
 }
 
@@ -354,11 +354,12 @@ async function updateEnabled(plugin: Plugin, enabled: boolean) {
     if (data.code !== 200) throw new Error(data.message || "更新插件状态失败");
     plugin.enabled = enabled;
     ElMessage.success(enabled ? "插件已启用" : "插件已禁用");
-    if (plugin.type === "node")
+    // ACT: 时间轴插件动作依赖工具启停事件；node/tool 都发同一事件，禁用后旧动作立即失效。
+    if (plugin.type === "node" || plugin.type === "tool")
       window.dispatchEvent(new CustomEvent("easyvideogen:plugin-installed", { detail: { type: plugin.type, name: plugin.name } }));
     if (plugin.type === "ext") window.dispatchEvent(new CustomEvent("easyvideogen:ext-updated", { detail: { name: plugin.name } }));
   } catch (error) {
-    ElMessage.error(errorMessage(error, "更新插件状态失败，请重试"));
+    ElMessage.warning(errorMessage(error, "更新插件状态失败，请重试"));
   } finally {
     pendingPlugins.value.delete(plugin.key);
   }
@@ -385,8 +386,9 @@ async function uninstallPlugin(plugin: Plugin) {
       selectedConfigPlugin.value = undefined;
     }
     ElMessage.success("插件已卸载");
+    window.dispatchEvent(new CustomEvent("easyvideogen:plugin-installed", { detail: { type: plugin.type, name: plugin.name } }));
   } catch (error) {
-    ElMessage.error(errorMessage(error, "卸载插件失败，请重试"));
+    ElMessage.warning(errorMessage(error, "卸载插件失败，请重试"));
   } finally {
     pendingPlugins.value.delete(plugin.key);
   }

@@ -30,7 +30,7 @@
                 <messageMarkdown :content="part.content" :streaming="!!message.streaming" :directory="sessionDirectory" />
               </details>
               <slot v-else-if="part.type === 'tool'" name="tool" :tool="part.tool" :sessionId="sessionId" :status="status" :pause="pause" :resume="resume">
-                <toolMessage v-model:collapsed="part.collapsed" :tool="part.tool" :directory="sessionDirectory" :toolSessionId="sessionId || undefined" @copy="copyMessage" />
+                <toolMessage v-model:collapsed="part.collapsed" :tool="part.tool" :directory="sessionDirectory" :toolSessionId="sessionId || undefined" />
               </slot>
               <messageMarkdown v-else-if="part.type === 'text' && part.content" :content="part.content" :streaming="!!message.streaming" :directory="sessionDirectory" />
             </template>
@@ -99,7 +99,6 @@ import messageMarkdown from "@/components/messageMarkdown.vue";
 import toolMessage from "./agent/toolMessage.vue";
 import { createReplyStream, readAgentEvents } from "./agent/replyStream";
 import { modelChoices } from "@/stores/settings";
-import { writeClipboardText } from "@/lib/clipboard";
 import { showNotification } from "@/lib/notification";
 
 const props = withDefaults(defineProps<{
@@ -332,11 +331,6 @@ function stop() {
   stopping = pending;
   controller?.abort();
   void pending.finally(() => { if (stopping === pending) stopping = undefined; });
-}
-
-async function copyMessage(content: string) {
-  try { await writeClipboardText(content); }
-  catch { ElMessage.warning("复制没有完成，请手动选择内容"); }
 }
 
 function updateFollowing() {
@@ -573,7 +567,8 @@ defineExpose({ send, pause, resume, stop, clearConversation, sessionId, msgList,
       display: flex;
       flex-direction: column;
       overflow-y: auto;
-      .conversationColumn { flex-shrink: 0; height: 380px; }
+      // ACT: 短屏按可用视口收住对话列，固定 380px 会把发送区推到弹框首屏之外。
+      .conversationColumn { flex-shrink: 0; height: min(380px, 52dvh); }
       .auxiliaryArea { flex-shrink: 0; min-height: 280px; overflow: visible; }
     }
   }

@@ -3,6 +3,7 @@
     <header class="chatHeader">
       <icon-sparkles :size="16" aria-hidden="true" />
       <span>方案 <small>{{ plans.length }}</small></span>
+      <span v-if="modelUnavailable" class="modelNotice" role="status">所选模型已下架，请重新选择</span>
     </header>
     <div class="planContent">
       <div v-if="plans.length || tasks.length" class="itemList" aria-label="动画列表">
@@ -28,7 +29,14 @@
         <p>描述模型动作和运镜要求</p>
       </template>
     </div>
-    <p class="instructionHint">{{ referenceCount ? `使用 ${referenceCount} 个关键帧生成运镜` : result ? `参考：${result.name}` : '模型动画与运镜同步生成' }}</p>
+    <div v-if="draft" class="draftActions" role="group" aria-label="导演草稿">
+      <span class="draftMeta">草稿 {{ draft.draftId }} · v{{ draft.draftVersion ?? 0 }}{{ draft.previewStale ? " · 预览已失效" : "" }}</span>
+      <el-button text aria-label="查看草稿" @click="emit('viewDraft')">查看</el-button>
+      <el-button text aria-label="接管草稿" @click="emit('takeOverDraft')">接管</el-button>
+      <el-button text type="primary" :disabled="!canConfirmDraft" aria-label="确认草稿" @click="emit('confirmDraft')">确认</el-button>
+      <el-button text aria-label="丢弃草稿" @click="emit('discardDraft')">丢弃</el-button>
+    </div>
+    <p class="instructionHint">{{ referenceCount ? `使用 ${referenceCount} 个${directorTerm("anchor")}生成运镜` : result ? `参考：${result.name}` : '模型动画与运镜同步生成' }}</p>
     <footer class="chatFooter">
       <div class="inputContent"><slot name="input" /></div>
       <div class="inputActions">
@@ -37,7 +45,7 @@
             <el-option v-for="item in provider.models" :key="item.modelId" :label="item.label" :value="JSON.stringify([item.providerId, item.modelId])" />
           </el-option-group>
         </el-select>
-        <el-button class="sendButton" type="primary" round :disabled="initializing || !prompt.trim() || !model" aria-label="生成动画" @click="sendInstruction">
+        <el-button class="sendButton" type="primary" round :disabled="initializing || !prompt.trim() || !model || modelUnavailable" :title="modelUnavailable ? '所选模型已下架，请重新选择' : undefined" aria-label="生成动画" @click="sendInstruction">
           <icon-sparkles :size="14" /><span>生成方案</span>
         </el-button>
       </div>
@@ -53,9 +61,30 @@ import type { NodeAiModel } from "@easyvideogen/nodes-scaffold/runtime";
 import { groupNodeModels } from "@easyvideogen/node-shared/groupNodeModels";
 
 import type { DirectorPlan, DirectorPlanItem, DirectorGeneration } from "./sceneAnimation";
+import { directorTerm } from "./directorTerms";
 
-const props = defineProps<{ result?: DirectorPlan; referenceCount: number; initializing: boolean; plans: DirectorPlanItem[]; selectedPlanId: string; tasks: DirectorGeneration[]; models: NodeAiModel[]; modelsLoading: boolean }>();
-const emit = defineEmits<{ editInstruction: [value: string]; selectPlan: [id: string]; send: []; loadModels: [] }>();
+type DirectorDraftView = {
+  draftId: string;
+  draftVersion?: number;
+  previewId?: string;
+  previewHash?: string;
+  changedPaths?: string[];
+  previewStale?: boolean;
+  takenOver?: boolean;
+};
+
+const props = defineProps<{
+  result?: DirectorPlan; referenceCount: number; initializing: boolean; plans: DirectorPlanItem[]; selectedPlanId: string;
+  tasks: DirectorGeneration[]; models: NodeAiModel[]; modelsLoading: boolean; draft?: DirectorDraftView;
+  /** 配置的模型已不在可选列表：禁用发送并保留重选入口。 */
+  modelUnavailable?: boolean;
+}>();
+const emit = defineEmits<{
+  editInstruction: [value: string]; selectPlan: [id: string]; send: []; loadModels: [];
+  viewDraft: []; takeOverDraft: []; confirmDraft: []; discardDraft: [];
+}>();
+// ACT: 失效预览或已被接管时禁止确认；焦点仍由面板按钮按 Tab 顺序可达。
+const canConfirmDraft = computed(() => Boolean(props.draft && !props.draft.previewStale && !props.draft.takenOver && props.draft.previewId && props.draft.previewHash));
 const prompt = defineModel<string>("prompt", { default: "" });
 const model = defineModel<string>("model", { default: "" });
 const modelGroups = computed(() => groupNodeModels(props.models));
@@ -67,6 +96,22 @@ function sendInstruction() {
 </script>
 
 <style scoped lang="scss">
+.draftActions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+
+  .draftMeta {
+    flex: 1 1 100%;
+    font-size: 11px;
+    color: var(--el-text-color-secondary);
+    overflow-wrap: anywhere;
+  }
+}
+
 .directorPanel {
   display: flex;
   flex-direction: column;
@@ -74,6 +119,11 @@ function sendInstruction() {
   min-height: 0;
   height: 100%;
   color: var(--el-text-color-primary);
+
+  .modelNotice {
+    font-size: 11px;
+    color: var(--el-color-warning);
+  }
 
   .chatHeader {
     display: flex;
@@ -110,7 +160,7 @@ function sendInstruction() {
           strong { display: block; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
           span { display: block; margin-top: 3px; color: var(--el-text-color-secondary); font-size: 11px; }
           .planInstruction { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; user-select: text; }
-          .generationError { color: var(--el-color-danger); overflow-wrap: anywhere; }
+          .generationError { color: var(--el-color-warning); overflow-wrap: anywhere; }
         }
       }
     }

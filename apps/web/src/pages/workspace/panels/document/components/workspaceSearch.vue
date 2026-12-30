@@ -312,7 +312,6 @@ defineExpose({ open });
         .savedStatus { color: var(--el-color-success); }
       }
       .fileNotice, .fileError { margin: 6px 8px; font-size: 12px; color: var(--el-color-warning); overflow-wrap: anywhere; }
-      .fileError { color: var(--el-color-danger); }
       .matchResult {
         .matchButton, .matchPreview { display: flex; width: 100%; gap: 10px; padding: 5px 8px; box-sizing: border-box; text-align: left; font: 12px/1.7 Consolas, monospace; }
         .matchButton { border: 0; background: transparent; color: var(--el-text-color-primary); cursor: pointer;
@@ -324,7 +323,7 @@ defineExpose({ open });
         .matchSnippet, .previewLines { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
         mark { background: var(--el-color-warning-light-5); color: inherit; }
         .previewLines { flex: 1;
-          .beforeLine { background: var(--el-color-danger-light-9); }
+          .beforeLine { background: var(--el-fill-color-light); }
           .afterLine { background: var(--el-color-success-light-9); }
         }
       }

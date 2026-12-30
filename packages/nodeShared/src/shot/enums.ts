@@ -1,6 +1,6 @@
 /**
  * 景别与运镜术语取自 packages/skills/workflow/references/shotCraft.md，
- * 并覆盖 packages/skills/workflow/SKILL.md A7.3 的 全景/中景/近景/特写/大特写。
+ * 并覆盖技能约定中的 全景/中景/近景/特写/大特写。
  *
  * 放在 nodeShared 里作为唯一来源：故事板工具、生成节点与编译层都从这里取，
  * 不再各自复制一份枚举。

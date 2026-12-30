@@ -4,7 +4,7 @@
       <el-text size="small" type="info">连接本地或远程 MCP 服务，供 Agent 调用工具。</el-text>
       <el-button v-if="canManage" size="small" type="primary" :icon="IconPlus" :disabled="loading" @click="openEditor()">添加 MCP</el-button>
     </div>
-    <el-alert v-if="listError" class="listError" :title="listError" type="error" :closable="false" showIcon>
+    <el-alert v-if="listError" class="listError" :title="listError" type="warning" :closable="false" showIcon>
       <el-button size="small" @click="refreshKey++">重试</el-button>
     </el-alert>
     <div v-loading="loading" class="serverList" :aria-busy="loading">
@@ -14,7 +14,7 @@
           <el-tag size="small" type="info">{{ transportLabels[server.transport] }}</el-tag>
         </div>
         <p v-if="canManage" class="serverAddress">{{ server.transport === "stdio" ? server.command : server.url }}</p>
-        <el-text v-if="server.loadError" type="danger" size="small">{{ server.loadError }}</el-text>
+        <el-text v-if="server.loadError" type="warning" size="small">{{ server.loadError }}</el-text>
         <div class="serverFooter">
           <label v-if="canManage" class="serverToggle">
             <span>{{ server.enabled ? "已启用" : "已禁用" }}</span>
@@ -34,7 +34,7 @@
               width="240"
               confirmButtonText="删除"
               cancelButtonText="取消"
-              confirmButtonType="danger"
+              confirmButtonType="warning"
               hideIcon
               @confirm="removeServer(server)">
               <template #reference>
@@ -386,7 +386,7 @@ async function setEnabled(server: McpServerConfig, enabled: boolean) {
     if (data.code !== 200) throw new Error(data.message || "更新 MCP 状态失败");
     server.enabled = enabled;
   } catch (cause) {
-    if (!controller.signal.aborted) ElMessage.error(errorMessage(cause));
+    if (!controller.signal.aborted) ElMessage.warning(errorMessage(cause));
   } finally { pendingServers.value.delete(server.id); }
 }
 
@@ -401,7 +401,7 @@ async function removeServer(server: McpServerConfig) {
     ElMessage.success("MCP 服务已删除");
   } catch (cause) {
     if (!controller.signal.aborted) {
-      ElMessage.error(errorMessage(cause));
+      ElMessage.warning(errorMessage(cause));
       refreshKey.value++;
     }
   } finally { pendingServers.value.delete(server.id); }
@@ -521,7 +521,7 @@ async function removeServer(server: McpServerConfig) {
     > svg { flex-shrink: 0; }
     .loadingIcon { animation: statusSpin 1s linear infinite; }
     .successIcon { color: var(--el-color-success); }
-    .errorIcon { margin-top: 2px; color: var(--el-color-danger); }
+    .errorIcon { margin-top: 2px; color: var(--el-color-warning); }
     &.hasError { align-items: flex-start; }
     .errorText {
       flex: 1;

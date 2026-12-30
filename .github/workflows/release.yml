@@ -1,0 +1,204 @@
+name: Release EasyVideoGen
+run-name: Release EasyVideoGen ${{ github.event_name == 'push' && github.ref_name || (inputs.allowUnsigned && format('v{0}-internal', inputs.version) || (startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version))) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 发布版本号（X.Y.Z）
+        type: string
+        required: true
+      ref:
+        description: 留空使用当前选择的版本；签名构建要求与所选工作流版本为同一提交
+        type: string
+      allowUnsigned:
+        description: 内部测试渠道：构建未签名/未公证的 macOS 产物并发布为预发布（prerelease，不标记 latest）。正式发布必须两个 macOS 架构都通过签名+公证证据校验
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: easyvideogen-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建所有平台版本
+    uses: ./.github/workflows/build.yml
+    with:
+      target: all
+      ref: ${{ inputs.ref || github.sha }}
+      version: ${{ inputs.version || github.ref_name }}
+      generatePatch: true
+      allowUnsigned: ${{ inputs.allowUnsigned || false }}
+    secrets:
+      MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_NOTARIZATION_KEY_ID: ${{ secrets.MACOS_NOTARIZATION_KEY_ID }}
+      MACOS_NOTARIZATION_ISSUER_ID: ${{ secrets.MACOS_NOTARIZATION_ISSUER_ID }}
+      MACOS_NOTARIZATION_KEY_BASE64: ${{ secrets.MACOS_NOTARIZATION_KEY_BASE64 }}
+
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 判定发布渠道
+        id: channel
+        env:
+          allowUnsigned: ${{ inputs.allowUnsigned && 'true' || 'false' }}
+          releaseVersion: ${{ needs.build.outputs.version }}
+        run: |
+          # ACT: allowUnsigned 是内部渠道开关：内部产物使用独立 -internal 标签、prerelease、且绝不标记 latest；
+          # 正式发布（tag push 或未勾选 allowUnsigned）走 vX.Y.Z，并要求两个 macOS 架构都有签名+公证证据。
+          internal="$allowUnsigned"
+          tag="v${releaseVersion}"
+          makeLatest="true"
+          prerelease="false"
+          if [[ "$internal" == "true" ]]; then
+            tag="v${releaseVersion}-internal"
+            makeLatest="false"
+            prerelease="true"
+          fi
+          {
+            echo "internal=$internal"
+            echo "tagName=$tag"
+            echo "makeLatest=$makeLatest"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+      - name: 校验已有版本标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          buildCommit: ${{ needs.build.outputs.commit }}
+          tagName: ${{ steps.channel.outputs.tagName }}
+        run: |
+          node --input-type=module <<'JS'
+          const tag = `refs/tags/${process.env.tagName}`;
+          const api = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`;
+          const headers = { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json" };
+          let response = await fetch(`${api}/git/ref/tags/${encodeURIComponent(process.env.tagName)}`, {
+            headers,
+            signal: AbortSignal.timeout(30000),
+          });
+          if (response.status !== 404) {
+            if (!response.ok) throw new Error(`读取版本标签失败（HTTP ${response.status}）`);
+            let { object } = await response.json();
+            while (object.type === "tag") {
+              response = await fetch(`${api}/git/tags/${object.sha}`, { headers, signal: AbortSignal.timeout(30000) });
+              if (!response.ok) throw new Error(`解析版本标签失败（HTTP ${response.status}）`);
+              ({ object } = await response.json());
+            }
+            if (object.type !== "commit" || object.sha !== process.env.buildCommit) throw new Error(`${tag} 与构建提交不一致，请使用新版本号或选择该标签对应的代码。`);
+          }
+          JS
+      - name: 下载各平台产物
+        uses: actions/download-artifact@v8
+        with:
+          pattern: EasyVideoGen-${{ needs.build.outputs.version }}-*
+          path: artifacts
+          merge-multiple: true
+      - name: 校验发布证据（签名/公证/内部渠道）
+        env:
+          internal: ${{ steps.channel.outputs.internal }}
+          allowUnsigned: ${{ inputs.allowUnsigned && 'true' || 'false' }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readdirSync, rmSync } from "node:fs";
+
+          const internal = process.env.internal === "true";
+          const allowUnsigned = process.env.allowUnsigned === "true";
+          const files = readdirSync("artifacts");
+          // ACT: build.yml 的标记文件名带架构大小写（macArm64/macX64），这里统一按不区分大小写匹配，避免双架构证据被漏判。
+          const internalMarkerPattern = /^internal-unsigned-mac(?:arm64|x64)\.txt$/i;
+          const verifiedPattern = /^verified-mac(?:arm64|x64)\.txt$/i;
+          const internalMarkers = files.filter(name => internalMarkerPattern.test(name) || name === "unsigned-macx64.txt");
+          const verifiedArm = files.some(name => /^verified-macarm64\.txt$/i.test(name));
+          const verifiedIntel = files.some(name => /^verified-macx64\.txt$/i.test(name));
+          // 证据文件只用于门禁，不能作为 Release 附件对外提供。
+          for (const name of files) {
+            if (verifiedPattern.test(name) || internalMarkerPattern.test(name) || name === "unsigned-macx64.txt") rmSync(`artifacts/${name}`);
+          }
+          if (internal) {
+            if (!allowUnsigned) throw new Error("内部渠道缺少 allowUnsigned 显式开关，已停止发布。");
+            // 内部渠道放行未签名/未公证的 macOS 产物；统一按 prerelease 发布且绝不标记 latest。
+            console.log(internalMarkers.length
+              ? `内部渠道：检测到 ${internalMarkers.length} 个未签名 macOS 产物标记；本次发布为 prerelease 且不标记 latest。`
+              : "内部渠道：未检测到未签名标记，仍按内部渠道 prerelease 发布且不标记 latest。");
+          } else {
+            if (internalMarkers.length) {
+              throw new Error("检测到内部放行（未签名/未公证）的 macOS 产物，禁止进入正式 Release；请改用 allowUnsigned 内部渠道。正式发布只接受签名+公证验证通过的产物。");
+            }
+            if (!verifiedArm || !verifiedIntel) {
+              throw new Error(`正式 Release 需要 macOS ARM64 与 Intel 两个架构的签名+公证验证证据（verified-macArm64.txt 与 verified-macX64.txt 同时存在）；当前 ARM64=${verifiedArm} Intel=${verifiedIntel}。已停止发布且不会标记 latest。`);
+            }
+            console.log("正式渠道：ARM64 与 Intel 均通过签名+公证验证证据校验。");
+          }
+          JS
+      - name: 生成下载说明
+        env:
+          releaseVersion: ${{ needs.build.outputs.version }}
+          internal: ${{ steps.channel.outputs.internal }}
+          tagName: ${{ steps.channel.outputs.tagName }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readdirSync, writeFileSync } from "node:fs";
+
+          const internal = process.env.internal === "true";
+          const version = process.env.releaseVersion;
+          const files = readdirSync("artifacts");
+          const findInstaller = (label, matches) => {
+            const names = files.filter(matches);
+            if (names.length !== 1) throw new Error(`${label} 安装包数量应为 1，实际为 ${names.length}`);
+            return names[0];
+          };
+          const windows = findInstaller("Windows", name => name === `EasyVideoGen-${version}-Setup.exe`);
+          const macArm = findInstaller("macOS ARM64", name => name.endsWith(".dmg") && name.includes("arm64"));
+          const macIntel = findInstaller("macOS x64", name => name.endsWith(".dmg") && name.includes("x64"));
+          const baseUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/releases/download/${process.env.tagName}`;
+          const download = name => `${baseUrl}/${encodeURIComponent(name)}`;
+          writeFileSync("releaseBody.md", [
+            "## 📦 下载指南",
+            "",
+            "选择你的设备对应的安装包，点击即可下载：",
+            "",
+            "| 你的设备 | 下载 |",
+            "| --- | --- |",
+            `| 💻 Windows（64 位） | [⬇️ 下载 Windows 安装包](${download(windows)}) |`,
+            `| 🍎 Mac（M 系列芯片） | [⬇️ 下载 M 系列 Mac 安装包](${download(macArm)}) |`,
+            `| 🍎 Mac（Intel 芯片） | [⬇️ 下载 Intel Mac 安装包](${download(macIntel)}) |`,
+            "",
+            "> 💡 手动安装请选择上表中的链接。macOS 的其余文件供应用内自动更新使用。",
+            "> 💻 **Windows 更新方式**：Windows 版未配置应用内更新签名公钥，应用内自动更新会明确显示不可用；请下载最新**完整安装包**覆盖安装升级，不要依赖增量更新。",
+            "",
+            "## 🚀 安装说明",
+            "",
+            "- 💻 **Windows**：双击下载的安装包，按提示完成安装。",
+            "- 🍎 **Mac**：打开下载的安装包，将 `EasyVideoGen.app` 拖入“应用程序”，再从“应用程序”打开。",
+            "",
+            internal
+              ? "> ⚠️ **内部测试渠道**：本次发布是 prerelease，不会标记 latest；macOS 产物未完成 Developer ID 签名或 Apple 公证，仅供内部测试，禁止对外分发。正式发布要求 ARM64 与 Intel 两个架构都完成签名与 Apple 公证。"
+              : "M 系列与 Intel Mac 安装包均已完成 Developer ID 签名与 Apple 公证。首次打开时，macOS 仍可能提示确认打开从互联网下载的应用。",
+            "",
+            "---",
+            "",
+          ].join("\n"));
+          JS
+      - name: 发布安装包及更新文件
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.channel.outputs.tagName }}
+          target_commitish: ${{ needs.build.outputs.commit }}
+          name: EasyVideoGen ${{ needs.build.outputs.version }}${{ steps.channel.outputs.internal == 'true' && '（内部测试）' || '' }}
+          make_latest: ${{ steps.channel.outputs.makeLatest }}
+          prerelease: ${{ steps.channel.outputs.prerelease }}
+          body_path: releaseBody.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: artifacts/*

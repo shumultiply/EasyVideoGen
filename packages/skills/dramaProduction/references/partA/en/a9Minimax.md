@@ -6,7 +6,7 @@ MiniMax bodies are routed by adapter version; the family does not share one shel
 - `MiniMax-Hailuo-2.3`: `minimax.v1`, text / singleImage; 6s supports 768P and 1080P, 10s supports 768P only.
 - `I2V-01-Director`: `minimax.v1`, singleImage only; 6s at 720P.
 
-The final body is compiled by `node:compileShotPrompt` from adapter.prompt. Do not hand-write vendor protocol. Model capabilities come from `listMediaModels` and the target node; the numbers here are common tiers only.
+The final body is compiled from adapter.prompt by the shared compiler: submit the same ShotIR directly to `generateVideo` / `generateMediaBatch` and the generation tool compiles it; use `node:compileShotPrompt` when you need a reusable text node, a preview, or a same-source body — both use the same compiler. Do not hand-write vendor protocol. Model capabilities come from `listMediaModels` and the target node; the numbers here are common tiers only.
 
 #### A9.3.1 H3 base mode (text / singleImage / startEndRequired)
 
@@ -26,7 +26,7 @@ non_diegetic_music: 1–3 sentences of music only the audience can hear; use N/A
 - Write camera movement as `The camera pushes in at slow speed...`, not `[Push in]`.
 - Keep stable speaker IDs `(S1)`, `(S2)`; dialogue goes only inside `<d>[Language] original text</d>`.
 - For I2V, start from the image and describe forward development; for FL2VA, describe the path between first and last frames instead of repeating both static images.
-- Do not send unverified H3 fields such as `generate_audio` or `watermark`.
+- H3 officially supports `generate_audio` (default `true`); audio output is controlled by the request field. Keep audio on unless the user explicitly asks for silence; sound and dialogue still follow the prompt rules in this section. `watermark` does not belong in the prompt.
 
 #### A9.3.2 H3 full-reference mode (reference array)
 

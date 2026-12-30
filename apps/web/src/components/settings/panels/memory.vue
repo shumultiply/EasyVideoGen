@@ -5,7 +5,7 @@
         <h3 id="instructionsTitle">EasyVideoGen 说明</h3>
         <p class="description">为所有聊天提供额外说明和上下文。支持 Markdown，保存后下一次发送消息时生效。</p>
       </div>
-      <el-alert v-if="document.error" :title="getDocumentError(document)" type="error" :closable="false" showIcon />
+      <el-alert v-if="document.error" :title="getDocumentError(document)" type="warning" :closable="false" showIcon />
       <el-input
         v-model="document.content"
         type="textarea"
@@ -41,6 +41,19 @@
       </div>
     </section>
     <section class="settingSection">
+      <el-alert
+        v-if="memoryDocument.legacy"
+        class="legacyMemoryNotice"
+        type="warning"
+        :closable="false"
+        showIcon
+        title="检测到旧版未分类记忆"
+        data-legacy-memory-notice>
+        <div class="legacyMemoryBody">
+          <span>旧版记忆当前不会自动用于新对话。确认保存后将作为全局偏好生效；项目事实建议让 Agent 用项目记忆保存，原文不会删除。</span>
+          <el-button size="small" type="primary" data-legacy-memory-open @click="viewMemory">查看并确认</el-button>
+        </div>
+      </el-alert>
       <div class="memoryOptions">
         <div class="settingHeader">
           <div class="settingInfo">
@@ -78,7 +91,16 @@
     </section>
     <el-dialog v-model="memoryVisible" title="EasyVideoGen 记忆" width="min(760px, calc(100vw - 32px))" alignCenter appendToBody>
       <div class="memoryContent">
-        <el-alert v-if="memoryDocument.error" :title="getDocumentError(memoryDocument)" type="error" :closable="false" showIcon />
+        <el-alert v-if="memoryDocument.error" :title="getDocumentError(memoryDocument)" type="warning" :closable="false" showIcon />
+        <el-alert
+          v-if="memoryDocument.legacy"
+          class="legacyMemoryNotice"
+          type="warning"
+          :closable="false"
+          showIcon
+          title="旧版未分类记忆当前不会自动用于新对话"
+          description="确认保存后将写入全局偏好标记并自动注入新对话；项目事实建议让 Agent 用项目记忆保存。原文不会删除。"
+          data-legacy-memory-dialog />
         <el-input
           v-if="memoryEditing"
           v-model="memoryDocument.content"
@@ -106,12 +128,24 @@
               重新加载
             </el-button>
             <el-button
+              v-if="memoryDocument.legacy"
+              type="primary"
+              :icon="IconCheck"
+              :loading="memoryDocument.saving"
+              :disabled="memoryDocument.loading || memoryDocument.conflict || memoryDocument.content.length > maxLength"
+              aria-label="确认为全局偏好"
+              data-legacy-confirm
+              @click="saveMemory">
+              确认为全局偏好
+            </el-button>
+            <el-button
               v-if="memoryEditing"
               type="primary"
               :icon="IconDeviceFloppy"
               :loading="memoryDocument.saving"
-              :disabled="memoryDocument.loading || memoryDocument.conflict || !isDirty(memoryDocument) || memoryDocument.content.length > maxLength"
+              :disabled="memoryDocument.loading || memoryDocument.conflict || (!isDirty(memoryDocument) && !memoryDocument.legacy) || memoryDocument.content.length > maxLength"
               aria-label="保存本地记忆"
+              data-memory-save
               @click="saveMemory">
               保存
             </el-button>
@@ -130,11 +164,11 @@ import { msg, translate } from "@easyvideogen/i18n/vue";
 import { computed, onActivated, reactive, ref, watch } from "vue";
 import axios from "axios";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { IconDeviceFloppy, IconEdit, IconEye, IconRefresh, IconTrash } from "@tabler/icons-vue";
+import { IconCheck, IconDeviceFloppy, IconEdit, IconEye, IconRefresh, IconTrash } from "@tabler/icons-vue";
 import { saveSettings, settings } from "@/stores/settings";
 import messageMarkdown from "@/components/messageMarkdown.vue";
 
-type DocumentContent = { content: string; revision: string };
+type DocumentContent = { content: string; revision: string; legacy?: boolean };
 type DocumentState = DocumentContent & {
   savedContent: string;
   loaded: boolean;
@@ -142,6 +176,8 @@ type DocumentState = DocumentContent & {
   saving: boolean;
   conflict: boolean;
   error: string;
+  /** 服务端旧版未分类记忆：当前不会自动注入，保存当前内容后确认为全局偏好。 */
+  legacy: boolean;
 };
 type DocumentResponse = { code: number; data: DocumentContent; message?: string };
 
@@ -158,6 +194,7 @@ const document = reactive<DocumentState>({
   saving: false,
   conflict: false,
   error: "",
+  legacy: false,
 });
 const memoryEnabled = computed(() => {
   const value = settings.value.personalization;
@@ -168,7 +205,7 @@ const memoryAction = ref<"view" | "delete" | "">("");
 const memoryVisible = ref(false);
 const memoryEditing = ref(false);
 const memoryDocument = reactive<DocumentState>({
-  content: "", revision: "", savedContent: "", loaded: false, loading: false, saving: false, conflict: false, error: "",
+  content: "", revision: "", savedContent: "", loaded: false, loading: false, saving: false, conflict: false, error: "", legacy: false,
 });
 
 function isDirty(document: DocumentState) {
@@ -199,6 +236,7 @@ async function loadDocument(document: DocumentState, name: "agents" | "memory", 
     document.content = data.data.content;
     document.savedContent = data.data.content;
     document.revision = data.data.revision;
+    document.legacy = data.data.legacy === true;
     document.loaded = true;
     document.conflict = false;
   } catch (error) {
@@ -224,10 +262,12 @@ async function reloadDocument(document: DocumentState, name: "agents" | "memory"
 }
 
 async function saveDocument(document: DocumentState, name: "agents" | "memory") {
-  if (!document.loaded || document.loading || document.saving || document.conflict || !isDirty(document)) return;
+  const legacyMemory = name === "memory" && document.legacy;
+  // ACT: 旧版未分类记忆允许“内容未改也确认保存”，由服务端写入全局标记；普通文档仍只在有修改时保存。
+  if (!document.loaded || document.loading || document.saving || document.conflict || (!isDirty(document) && !legacyMemory)) return;
   const content = document.content;
   if (content.length > maxLength) {
-    ElMessage.error(`内容不能超过 ${maxLength} 个字符`);
+    ElMessage.warning(`内容不能超过 ${maxLength} 个字符`);
     return;
   }
   document.saving = true;
@@ -245,13 +285,14 @@ async function saveDocument(document: DocumentState, name: "agents" | "memory") 
     if (data.code !== 200) throw new Error(data.message || "保存失败，请重试");
     document.savedContent = data.data.content;
     document.revision = data.data.revision;
+    document.legacy = data.data.legacy === true;
     if (document.content === content) document.content = data.data.content;
-    ElMessage.success(`${name === "agents" ? "EasyVideoGen 说明" : "本地记忆"}已保存`);
+    ElMessage.success(legacyMemory ? "已确认为全局偏好" : `${name === "agents" ? "EasyVideoGen 说明" : "本地记忆"}已保存`);
     return true;
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status === 409) document.conflict = true;
     document.error = document.conflict ? conflictMessage.id : errorMessage(error);
-    ElMessage.error(getDocumentError(document));
+    ElMessage.warning(getDocumentError(document));
   } finally {
     document.saving = false;
   }
@@ -266,7 +307,7 @@ async function setMemoryEnabled(memoryEnabled: boolean) {
       return { personalization: { ...(value && typeof value === "object" && !Array.isArray(value) ? value : {}), memoryEnabled } };
     });
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     savingMemorySetting.value = false;
   }
@@ -284,9 +325,9 @@ async function viewMemory() {
   try {
     await loadDocument(memoryDocument, "memory");
     if (memoryDocument.loaded) memoryVisible.value = true;
-    else ElMessage.error(getDocumentError(memoryDocument));
+    else ElMessage.warning(getDocumentError(memoryDocument));
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     memoryAction.value = "";
   }
@@ -321,11 +362,11 @@ async function deleteMemory() {
     );
     if (data.code === 409) throw new Error("本地记忆已更新，未删除任何内容。请重新查看后重试。");
     if (data.code !== 200) throw new Error(data.message || "删除本地记忆失败，请重试");
-    Object.assign(memoryDocument, data.data, { savedContent: data.data.content, loaded: true, conflict: false, error: "" });
+    Object.assign(memoryDocument, data.data, { savedContent: data.data.content, loaded: true, conflict: false, error: "", legacy: data.data.legacy === true });
     memoryEditing.value = false;
     ElMessage.success("本地记忆已删除");
   } catch (error) {
-    ElMessage.error(
+    ElMessage.warning(
       axios.isAxiosError(error) && error.response?.status === 409 ? "本地记忆已更新，未删除任何内容。请重新查看后重试。" : errorMessage(error)
     );
   } finally {
@@ -336,6 +377,8 @@ async function deleteMemory() {
 function refreshDocument() {
   if (!props.visible) return;
   void loadDocument(document, "agents");
+  // ACT: 打开设置页就检查旧版记忆，不必等用户先点“查看”才发现内容不会自动注入。
+  void loadDocument(memoryDocument, "memory");
 }
 
 watch(() => props.visible, refreshDocument, { immediate: true });
@@ -348,6 +391,19 @@ onActivated(refreshDocument);
   flex-direction: column;
   gap: 20px;
   padding: 0 4px 8px;
+
+  .legacyMemoryNotice {
+    margin: 0;
+  }
+
+  .legacyMemoryBody {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    line-height: 1.6;
+  }
 
   .settingSection {
     display: flex;

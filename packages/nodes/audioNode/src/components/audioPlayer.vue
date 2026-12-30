@@ -135,7 +135,7 @@ async function togglePlayback() {
   if (!element.paused) return element.pause();
   try { await element.play(); }
   catch (error) {
-    if (!disposed && !(error instanceof DOMException && error.name === "AbortError")) ElMessage.error("音频播放失败");
+    if (!disposed && !(error instanceof DOMException && error.name === "AbortError")) ElMessage.warning("音频播放失败");
   }
 }
 

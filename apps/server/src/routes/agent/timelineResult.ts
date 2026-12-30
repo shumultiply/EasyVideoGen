@@ -1,19 +1,57 @@
 import { Router } from "express";
 import { z } from "zod";
 import { validateFields } from "@/lib/middleware";
-import { success } from "@/lib/responseFormat";
+import { error, success } from "@/lib/responseFormat";
 import u from "@/utils";
 
 const inputSchema = z.object({
   directory: z.string().min(1),
   callId: z.uuid(),
+  opId: z.string().min(1).max(80),
+  canvasPath: z.string().min(1).max(4096).optional(),
+  executorGeneration: z.number().int().nonnegative(),
+  executedCanvasPath: z.string().min(1).max(4096).optional(),
+  resultCanvasPath: z.string().min(1).max(4096).optional(),
+  resultRevision: z.string().min(1).max(128).optional(),
+  // ACT: 进入真实副作用前的拒绝/取消为 false；已执行（含业务失败）为 true。
+  executed: z.boolean(),
   result: z.json().optional(),
+  // ACT: 回执必须能复算登记参数摘要并带上发起主体/运行身份；与账本不一致按身份冲突 409。
+  args: z.json().optional(),
+  argsHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  sessionFile: z.string().min(1).max(4096).optional(),
+  rootSessionFile: z.string().min(1).max(4096).optional(),
+  runId: z.string().min(1).max(500).optional(),
   error: z.string().min(1).max(8000).optional(),
+  // ACT: 当前窗口没有可用时间轴时明确回传 unavailable；桥保持等待，交给接管窗口或稍后恢复，不判整次调用失败。
+  unavailable: z.boolean().optional(),
+  cancelled: z.boolean().optional(),
+  // ACT: 执行端的结算分类；reconcileRequired 表示请求已发出但无法确认服务端是否已提交。
+  disposition: z.enum(["executed", "notExecuted", "reconcileRequired"]).optional(),
 });
 
+// ACT: 回执必先校验工作区/目标、操作身份、下发代次与见证摘要并持久结算，之后才返回成功。
 export default Router().post("/", validateFields(inputSchema.shape), async (req, res) => {
-  const { directory, callId, ...response } = req.body as z.infer<typeof inputSchema>;
+  const body = req.body as z.infer<typeof inputSchema>;
+  const { directory, callId, opId, canvasPath, executedCanvasPath, resultCanvasPath, result, args, ...witness } = body;
+  if (opId !== callId) throw Object.assign(new Error("时间轴回执的操作身份与传输标识不一致"), { status: 400, code: "AGENT_BRIDGE_OP_IDENTITY_INVALID" });
   const cwd = await u.workspace.resolveWorkspace(req, directory);
-  u.timeline.finishTimelineCall(cwd, callId, response);
-  res.json(success());
+  // ACT: 执行端回报的落点路径必须仍在工作区内；字符串归一化本身不授予访问权。
+  for (const path of [canvasPath, executedCanvasPath, resultCanvasPath]) {
+    if (path) await u.workspaceFile.resolveWorkspacePath(cwd, path);
+  }
+  const { outcome } = await u.timeline.settleTimelineCall(cwd, callId, {
+    ...witness,
+    ...(canvasPath ? { canvasPath } : {}),
+    ...(executedCanvasPath ? { executedCanvasPath } : {}),
+    ...(resultCanvasPath ? { resultCanvasPath } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(Object.hasOwn(body, "result") ? { result } : {}),
+  });
+  if (outcome === "unknownOperation") return res.status(404).json(error("时间轴调用不存在或已结束", { code: outcome }, 404));
+  // ACT: 待核对是执行端明确上报的可接受结算（200）；只有身份/代次/目标/证据冲突是 409。
+  if (outcome === "reconcileConflict" || outcome === "staleGeneration" || outcome === "identityMismatch" || outcome === "targetMismatch" || outcome === "invalidWitness") {
+    return res.status(409).json(error("时间轴回执与登记的操作身份/目标/执行代次不一致，已保留晚到证据待核对", { code: outcome }, 409));
+  }
+  res.json(success({ outcome }));
 });

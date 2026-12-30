@@ -64,6 +64,7 @@
       <span class="toolbarDivider" aria-hidden="true" />
       <el-button text :icon="IconCopyPlus" :disabled="busy || disabled" @click="operate('duplicate')">创建副本</el-button>
       <el-button text :icon="IconBoxMultiple" :disabled="busy || disabled" @click="operate('group')">打组</el-button>
+      <el-button text :icon="IconTrash" :disabled="busy || disabled" @click="emit('delete')">删除</el-button>
       <el-button text :icon="IconDeselect" :disabled="busy || disabled || !hasGroup" @click="operate('ungroup')">解组</el-button>
     </div>
   </el-card>
@@ -74,7 +75,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { getRectOfNodes, useVueFlow, type GraphNode, type Node, type XYPosition } from "@vue-flow/core";
 import { ElButton, ElCard, ElColorPicker, ElMessage, ElPopover } from "element-plus";
 import {
-  IconCopyPlus, IconBoxMultiple, IconDeselect,
+  IconCopyPlus, IconBoxMultiple, IconDeselect, IconTrash,
   IconLayoutGrid, IconLayoutColumns, IconLayoutRows,
 } from "@tabler/icons-vue";
 import { useNodeEvent } from "@easyvideogen/nodes-scaffold/nodeEvent";
@@ -82,6 +83,7 @@ import { finishGroupDrag, getSelectionRoots, getSelectionTree } from "../selecti
 import { arrangeSelection, type ArrangeSelectionMode } from "../arrangeSelection";
 import { remapNodeReferences } from "../canvasFiles";
 
+const emit = defineEmits<{ delete: [] }>();
 const props = defineProps<{
   batchHistory: (action: () => Promise<void>) => Promise<void>;
   getSignal: () => AbortSignal;
@@ -93,7 +95,7 @@ const busy = ref(false);
 const colorMenuVisible = ref(false);
 const colors = [
   { label: "灰色", value: "#808080" },
-  { label: "红色", value: "#ef4444" },
+  { label: "红色", value: "#f2334a" },
   { label: "橙色", value: "#f98b28" },
   { label: "黄色", value: "#f8bd3e" },
   { label: "绿色", value: "#2acb70" },
@@ -137,7 +139,13 @@ const toolbarStyle = computed(() => {
   const { x, y, zoom } = flow.viewport.value;
   const width = toolbar.value?.$el.offsetWidth ?? 0;
   const height = toolbar.value?.$el.offsetHeight ?? 0;
-  const left = Math.max(width / 2 + 8, Math.min(x + (bounds.x + bounds.width / 2) * zoom, flow.dimensions.value.width - width / 2 - 8));
+  const canvasWidth = flow.dimensions.value.width;
+  const usableWidth = Math.min(width, Math.max(0, canvasWidth - 16));
+  const center = canvasWidth / 2;
+  const minLeft = Math.min(center, 8 + usableWidth / 2);
+  const maxLeft = Math.max(minLeft, canvasWidth - usableWidth / 2 - 8);
+  // ACT: 超宽时以画布中心为落点，左右都不越出可用画布；不能只做单侧 clamp。
+  const left = Math.max(minLeft, Math.min(x + (bounds.x + bounds.width / 2) * zoom, maxLeft));
   // ACT: 顶部导航约占 56px，留出 8px 间隔；高度变化时再按导航实际尺寸定位。
   const top = Math.max(height + 64, Math.min(y + bounds.y * zoom - 12 - (hasGroup.value ? 30 * zoom : 0), flow.dimensions.value.height - 8));
   return { left: `${left}px`, top: `${top}px` };
@@ -328,7 +336,7 @@ function startDragCopy(selection: GraphNode[], withEdges: boolean) {
         finishGroupDrag(flow.getNodes.value, created);
       });
     } catch (error) {
-      if (!signal.aborted) ElMessage.error(error instanceof Error ? error.message : "拖动复制失败");
+      if (!signal.aborted) ElMessage.warning(error instanceof Error ? error.message : "拖动复制失败");
     } finally {
       signal.removeEventListener("abort", finish);
       busy.value = false;
@@ -374,7 +382,7 @@ async function operate(command: "duplicate" | "group" | "ungroup" | "mergeGroup"
       }
     });
   } catch (error) {
-    if (!signal.aborted) ElMessage.error(error instanceof Error ? error.message : "选区操作失败");
+    if (!signal.aborted) ElMessage.warning(error instanceof Error ? error.message : "选区操作失败");
   } finally {
     busy.value = false;
   }
@@ -388,16 +396,20 @@ defineExpose({ operate, startDragCopy, busy });
   position: absolute;
   z-index: 6;
   width: max-content;
+  max-width: min(calc(100% - 16px), 720px);
+  box-sizing: border-box;
   transform: translate(-50%, -100%);
 
   .toolbarActions {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 2px;
-    white-space: nowrap;
+    row-gap: 2px;
 
     .el-button {
+      flex: 0 0 auto;
       height: 28px;
       margin: 0;
       padding: 0 8px;
@@ -441,7 +453,7 @@ defineExpose({ operate, startDragCopy, busy });
       border: 1px solid rgb(255 255 255 / 20%);
       border-radius: 50%;
       background: radial-gradient(circle at 30% 25%, rgb(255 255 255 / 70%), transparent 60%),
-        conic-gradient(#ef4444, #f8bd3e, #2acb70, #0db5d0, #3b82f6, #8b5cf6, #ec399d, #ef4444);
+        conic-gradient(hsl(0 84% 60%), #f8bd3e, #2acb70, #0db5d0, #3b82f6, #8b5cf6, #ec399d, hsl(0 84% 60%));
     }
 
     .el-color-picker__color {

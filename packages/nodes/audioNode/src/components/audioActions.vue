@@ -101,7 +101,7 @@ function run() {
 }
 
 async function process() {
-  if (!nodeTypes?.value?.["remote-audioNode"]) return void ElMessage.error("请先启用音频节点插件");
+  if (!nodeTypes?.value?.["remote-audioNode"]) return void ElMessage.warning("请先启用音频节点插件");
   const source = props.file!.url;
   const id = crypto.randomUUID();
   const outputPath = `assets/${id}/audio.m4a`;
@@ -143,10 +143,10 @@ async function process() {
     mode.value = undefined;
     ElMessage.success("已在右侧生成新的音频节点");
   } catch (error) {
-    if (!current.signal.aborted) showNodeError(error, "音频处理失败");
+    if (!current.signal.aborted) showNodeError(error, "音频处理失败", { nodeId: node.id });
   } finally {
     if (!committed && created && workspace) await workspace.remove(`assets/${id}`, true).catch(error => {
-      if (error?.response?.data?.data?.code !== "ENOENT") showNodeError(error, "临时音频清理失败");
+      if (error?.response?.data?.data?.code !== "ENOENT") showNodeError(error, "临时音频清理失败", { nodeId: node.id });
     });
     if (current.signal.aborted) mode.value = undefined;
     processing.value = cancelling.value = false;

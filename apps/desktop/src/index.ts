@@ -8,10 +8,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, writeAtomicSync } from "@easyvideogen/file";
 import { file } from "@easyvideogen/file/bun";
 import { resolve } from "node:path";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { dlopen, ptr } from "bun:ffi";
 import type { DesktopRuntime, PluginInstallRequest } from "@easyvideogen/server/desktop";
-import { showNativeSplash } from "@easyvideogen/startup";
+import { keepMacWebViewsActive, showNativeSplash } from "@easyvideogen/startup";
 import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Screen, Utils, Updater } from "electrobun/main";
 import { parseInstallUrl } from "./protocol";
 import saveFile, { saveWorkspaceFile, selectSaveFile } from "./saveFile";
@@ -208,7 +209,14 @@ async function start() {
             mainWindow.activate();
             // ACT: 只限制页面接收请求的时间，不限制用户阅读弹窗；页面失去响应时仍可退出。
             quitAckTimer = setTimeout(() => request.resolve(undefined), 3000);
-            mainWindow.webview.executeJavascript(`window.dispatchEvent(new CustomEvent("easyvideogen:confirm-quit", { detail: ${JSON.stringify({ requestId: request.requestId })} }));`);
+            // ACT: WebView2 全屏视频会压在普通 DOM 弹窗上方；先退出全屏，再显示退出确认框，
+            // 否则点击 Windows 标题栏的关闭按钮时，确认框虽然已创建但用户看不到。
+            mainWindow.webview.executeJavascript(`(async () => {
+              if (document.fullscreenElement) {
+                try { await document.exitFullscreen(); } catch { /* 退出确认仍继续；超时后使用原生后备弹窗。 */ }
+              }
+              window.dispatchEvent(new CustomEvent("easyvideogen:confirm-quit", { detail: ${JSON.stringify({ requestId: request.requestId })} }));
+            })();`);
             const confirmed = await promise;
             if (confirmed !== undefined) return confirmed;
             mainWindow.webview.executeJavascript(`window.dispatchEvent(new CustomEvent("easyvideogen:confirm-quit", { detail: ${JSON.stringify({ requestId: request.requestId, cancelled: true })} }));`);
@@ -283,6 +291,20 @@ async function start() {
       if (detail.type === "quitShown" && "requestId" in detail && detail.requestId === pendingQuit?.requestId) clearTimeout(quitAckTimer);
       if (detail.type === "confirmQuit" && "requestId" in detail && detail.requestId === pendingQuit?.requestId
         && "confirmed" in detail && typeof detail.confirmed === "boolean") pendingQuit?.resolve(detail.confirmed);
+      // 显式配对：只由用户在桌面端确认后登记当前用户的宿主与唯一许可扩展。
+      if (detail.type === "pairBrowserHost" && "extensionId" in detail && typeof detail.extensionId === "string") {
+        void (async () => {
+          const { installBrowserHost } = await import("./browserHost");
+          const result = await installBrowserHost({
+            homeDirectory: homedir(),
+            dataDirectory,
+            extensionId: detail.extensionId as string,
+            hostPath: process.execPath,
+            installPath: installDirectory,
+          });
+          mainWindow.webview.executeJavascript(`window.dispatchEvent(new CustomEvent("easyvideogen:browser-host-installed", { detail: ${JSON.stringify(result)} }));`);
+        })().catch(error => console.error("浏览器配对登记失败：", error));
+      }
     });
     // 页面重载时监听器随旧页面销毁，安装请求等新页面 ready 后再投递。
     Electrobun.events.on(`will-navigate-${mainWindow.webview.id}`, (event: { data: { detail: unknown } }) => {
@@ -299,11 +321,49 @@ async function start() {
       pendingQuit?.resolve(false);
       deliverInstall = undefined;
     });
+    // ACT: 通知点击先恢复并聚焦窗口，再可选解析本机签发的一次性目标；不把参数当 URL 执行，也不打开外部链接。
+    const activatedNotificationIds = new Set<string>();
+    Electrobun.events.on("notification-clicked", (event: { data?: { detail?: unknown } }) => {
+      if (isClosing) return;
+      // ACT: 目标过期、重启或解析器缺失时窗口也必须回到前台，不能因解析失败而留在后台。
+      mainWindow.unminimize();
+      mainWindow.show();
+      mainWindow.activate();
+      const detail = event?.data?.detail;
+      const rawId = typeof detail === "string"
+        ? detail
+        : detail && typeof detail === "object" && "notificationId" in detail ? (detail as { notificationId?: unknown }).notificationId : undefined;
+      if (typeof rawId !== "string" || !/^ntf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawId)) return;
+      if (activatedNotificationIds.has(rawId)) return;
+      // 宿主解析：通知路由在发送时把一次性解析器登记到同一 app.locals，点击只交回不透明 ID。
+      const resolveNotificationTarget = (app.locals as { consumeNotificationActivation?: (id: string) => { directory: string; session: string } | undefined }).consumeNotificationActivation;
+      if (typeof resolveNotificationTarget !== "function") return;
+      let target: { directory: string; session: string } | undefined;
+      try { target = resolveNotificationTarget(rawId); }
+      catch (error) { console.warn("通知目标解析失败：", error); return; }
+      if (!target) return;
+      activatedNotificationIds.add(rawId);
+      if (activatedNotificationIds.size > 256) {
+        const oldest = activatedNotificationIds.values().next().value;
+        if (oldest) activatedNotificationIds.delete(oldest);
+      }
+      // 派发的是宿主解析好的目标，不做任意 URL 导航。
+      mainWindow.webview.executeJavascript(`window.dispatchEvent(new CustomEvent("easyvideogen:notification-activation", { detail: ${JSON.stringify({ target })} }));`);
+    });
     let isShowing = false;
     const updater = process.platform === "win32" ? createWindowsUpdater(PATHS.RESOURCES_FOLDER, Utils as unknown as Parameters<typeof createWindowsUpdater>[1]) : Updater;
     app.locals.desktop = {
       openUrl,
-      showNotification: Utils.showNotification,
+      showNotification(options) {
+        // ACT: 通知只透传标题/正文/静默与不透明一次性 ID；点击激活由系统事件回传该 ID，不拼路径或 URL。
+        const notification = options as { title: string; body?: string; silent?: boolean; notificationId?: string };
+        Utils.showNotification({
+          title: notification.title,
+          ...(notification.body !== undefined ? { body: notification.body } : {}),
+          ...(notification.silent !== undefined ? { silent: notification.silent } : {}),
+          ...(notification.notificationId ? { notificationId: notification.notificationId } : {}),
+        } as Parameters<typeof Utils.showNotification>[0]);
+      },
       showItemInFolder: Utils.showItemInFolder,
       readClipboardText: Utils.clipboardReadText,
       readClipboardImage: Utils.clipboardReadImage,
@@ -327,6 +387,14 @@ async function start() {
             splash = undefined;
           }
           isShowing = true;
+          if (process.platform === "darwin") {
+            // ACT: 窗口被完全遮挡约 8 分钟后 WebKit 会挂起页面 JS，画布工具调用随之卡住直到超时。
+            try {
+              if (keepMacWebViewsActive(resolve(PATHS.VIEWS_FOLDER, "../startup")) === 0) console.warn("未找到需要关闭挂起的 WKWebView");
+            } catch (error) {
+              console.warn("关闭 WKWebView 后台挂起失败：", error);
+            }
+          }
           // ACT: 安装器已完成注册；更新后的修复仅首次展示时执行，不阻塞主窗口。
           void restoreInstallRegistration(installDirectory);
         }
@@ -424,4 +492,18 @@ async function start() {
   }
 }
 
-void start();
+const nativeHostOrigin = process.argv.find(argument => argument.startsWith("chrome-extension://"));
+if (process.argv.includes("--native-host") || nativeHostOrigin) {
+  // ACT: 只在本机显式配对后进入 stdio 原生宿主模式；不创建主窗口、不监听调试端口。
+  void import("./browserHost").then(async ({ runNativeHostFromProcess }) => {
+    const installDirectory = resolve(PATHS.RESOURCES_FOLDER, process.platform === "darwin" ? "../../.." : "../..");
+    const dataDirectory = process.env.EASYVIDEOGEN_DATA_DIR ?? resolve(installDirectory, "data");
+    const summary = await runNativeHostFromProcess({ dataDirectory, origin: nativeHostOrigin, hostPath: process.execPath });
+    if (!summary.started) process.exitCode = 1;
+  }).catch(error => {
+    console.error("原生宿主启动失败：", error);
+    process.exit(1);
+  });
+} else {
+  void start();
+}

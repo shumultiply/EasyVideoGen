@@ -62,16 +62,27 @@
         <!-- ACT: confirm 用明确确认/取消，不渲染选项 radio；只有 confirmed=true 才算授权。 -->
         <el-button type="primary" plain :loading="submitting" :disabled="!canRespond || (supplementMode && !!supplement.trim())" @click="submitConfirm(true)">确认</el-button>
         <el-button v-if="supplementMode" :loading="submitting" :disabled="!canRespond || !supplement.trim()" @click="submitSupplement">提交补充</el-button>
-        <el-button :disabled="!canRespond || submitting" @click="submitConfirm(false)">取消</el-button>
+        <el-button :loading="submitting" :disabled="!canRespond || submitting" @click="submitConfirm(false)">取消</el-button>
       </div>
       <div v-else class="questionActions">
         <el-button type="primary" :loading="submitting" :disabled="!canRespond || (formRules.length ? !formApi : !draftAnswer || draftAnswer.length > 8000)" @click="submitAnswer(false)">
           提交回答
         </el-button>
-        <el-button :disabled="!canRespond || submitting" @click="submitAnswer(true)">跳过</el-button>
+        <el-button :loading="submitting" :disabled="!canRespond || submitting" @click="submitAnswer(true)">跳过</el-button>
       </div>
+      <p v-if="submitHint" class="questionHint" role="status">{{ submitHint }}</p>
       <div v-if="submitError" class="submitIssue">
-        <span role="status">提交没有完成，请重试。</span>
+        <span role="status">{{ submitErrorSummary }}</span>
+        <details class="technicalDetails">
+          <summary>技术详情</summary>
+          <pre class="errorText">{{ submitError }}</pre>
+        </details>
+      </div>
+    </template>
+    <template v-else-if="forceClosed">
+      <p class="questionText">这次确认已结束，不用再提交。</p>
+      <div v-if="submitError" class="submitIssue">
+        <span role="status">{{ submitErrorSummary }}</span>
         <details class="technicalDetails">
           <summary>技术详情</summary>
           <pre class="errorText">{{ submitError }}</pre>
@@ -136,6 +147,8 @@ const text = ref("");
 const supplement = ref("");
 const submitting = ref(false);
 const submitError = ref("");
+// ACT: 服务端已结算但前端工具状态尚未刷新时，本地强制结束等待，避免按钮反复点却无变化。
+const forceClosed = ref(false);
 const submittedAnswer = ref("");
 const submittedSkipped = ref(false);
 const submittedConfirmed = ref(false);
@@ -206,7 +219,7 @@ const remainingText = computed(() => {
 const toolResult = computed(() => {
   if (props.tool.status !== "success" || !props.tool.result) return;
   try {
-    return JSON.parse(props.tool.result) as { answer?: unknown; skipped?: boolean; confirmed?: boolean; supplement?: unknown; resolution?: { answered?: boolean; value?: unknown; by?: string } };
+    return JSON.parse(props.tool.result) as { answer?: unknown; skipped?: boolean; confirmed?: boolean; delegatedToAgent?: boolean; supplement?: unknown; resolution?: { answered?: boolean; value?: unknown; by?: string } };
   } catch { return; }
 });
 const skipped = computed(() => submittedSkipped.value || toolResult.value?.skipped === true);
@@ -238,11 +251,19 @@ const displayAnswer = computed(() => {
   const extra = raw.slice(first.length).trim();
   return extra ? `${option.label}\n${extra}` : option.label;
 });
-const waiting = computed(() => props.tool.status === "running" && !!props.tool.question?.callId && !answer.value);
+const waiting = computed(() => !forceClosed.value && props.tool.status === "running" && !!props.tool.question?.callId && !answer.value);
 // ACT: 参数校验未通过但回合仍在运行时，只提示正在整理；回合结束后才给出一次中性的「需要补充」提示。
 const organizing = computed(() => !!props.active && !props.tool.question?.callId && (props.tool.status === "running" || props.tool.status === "error"));
 const stopped = computed(() => props.tool.status === "interrupted");
-const unfinished = computed(() => !props.active && !stopped.value && props.tool.status !== "success");
+// ACT: 等待用户确认时 run 会暂停，active 可能为 false；此时仍必须展示真实问题/最终 Prompt，不能误判为“需要补充”。
+const unfinished = computed(() => !props.active && !waiting.value && !stopped.value && props.tool.status !== "success" && !forceClosed.value);
+const submitErrorSummary = computed(() => {
+  if (!submitError.value) return "";
+  if (forceClosed.value || /提问不存在或已结束|提问所属对话已结束/.test(submitError.value)) {
+    return "这次确认已在服务端结束，不用再点提交。";
+  }
+  return "提交没有完成，请重试。";
+});
 watch(waiting, active => {
   clearInterval(clockTimer);
   clockTimer = undefined;
@@ -252,14 +273,26 @@ watch(waiting, active => {
 }, { immediate: true });
 onBeforeUnmount(() => clearInterval(clockTimer));
 const draftAnswer = computed(() => [selected.value, text.value.trim()].filter(Boolean).join("\n"));
-watch(() => waiting.value ? props.tool.question?.callId : undefined, callId => {
-  if (!callId) return;
+const submitHint = computed(() => {
+  if (!waiting.value || submitting.value || confirmMode.value) return "";
+  if (!canRespond.value) return "当前无法提交：工作区未就绪。";
+  if (formRules.value.length) return formApi.value ? "" : "表单还在加载，请稍后再试。";
+  if (!draftAnswer.value) return "请先选择选项或填写回答；也可以点「跳过」。";
+  if (draftAnswer.value.length > 8000) return "回答（含选项）不能超过 8000 字。";
+  return "";
+});
+// ACT: callId 变化时重置本地结束态；ack 仍只在真正等待回答时发送，避免已结束提问被重新打开。
+watch(() => props.tool.question?.callId, (callId, previousCallId) => {
+  if (!callId || callId === previousCallId) return;
   submitError.value = "";
+  forceClosed.value = false;
   supplement.value = "";
   // choice 级默认项预选；旧字符串选项没有 defaultValue，行为不变。
   const defaultValue = props.tool.question?.defaultValue;
   if (defaultValue !== undefined && options.value.some(option => option.value === defaultValue)) selected.value = defaultValue;
-  if (!props.toolSessionId && !props.directory) return;
+}, { immediate: true });
+watch(() => waiting.value ? props.tool.question?.callId : undefined, callId => {
+  if (!callId || (!props.toolSessionId && !props.directory)) return;
   void axios.post(props.toolSessionId ? "/api/singleAgent/answer" : "/api/agent/answer", {
     ...(props.toolSessionId ? { sessionId: props.toolSessionId } : { directory: props.directory }),
     callId,
@@ -268,7 +301,10 @@ watch(() => waiting.value ? props.tool.question?.callId : undefined, callId => {
 }, { immediate: true });
 const statusText = computed(() => {
   if (organizing.value) return "正在整理";
+  if (forceClosed.value) return "已结束";
   if (unfinished.value) return "需要补充";
+  // ACT: 无人值守交还主 Agent 自主决定是正常结果，不是用户回答，也不是“未完成/失败”。
+  if (toolResult.value?.delegatedToAgent === true) return "已交主 Agent 决定";
   // ACT: 无人值守自动结果必须与用户回答区分，审计口径只认服务端生成的 by=auto。
   if (toolResult.value?.resolution?.by === "auto") {
     if (toolResult.value.resolution.answered === false) return "无人值守未完成";
@@ -283,11 +319,42 @@ const statusText = computed(() => {
   return waiting.value ? "等待回答" : "提问记录";
 });
 
+function readSubmitError(error: unknown, fallback: string) {
+  if (axios.isAxiosError(error)) {
+    const message = error.response?.data?.message || error.message;
+    return typeof message === "string" && message.trim() ? message : fallback;
+  }
+  return error instanceof Error && error.message.trim() ? error.message : fallback;
+}
+
+function isEndedQuestionError(error: unknown, message: string) {
+  if (/提问不存在或已结束|提问所属对话已结束/.test(message)) return true;
+  return axios.isAxiosError(error) && error.response?.status === 404;
+}
+
+function closeEndedQuestion(message: string) {
+  forceClosed.value = true;
+  submittedSkipped.value = true;
+  submitError.value = message;
+}
+
+function guardRespond(callId: string | undefined) {
+  if (!waiting.value || submitting.value) return false;
+  if (!callId || !canRespond.value) {
+    submitError.value = !callId ? "提问标识缺失，无法提交" : "当前工作区不可用，无法提交回答";
+    return false;
+  }
+  return true;
+}
+
 async function submitConfirm(confirmed: boolean) {
   const callId = props.tool.question?.callId;
-  if (!waiting.value || submitting.value || !canRespond.value || !callId) return;
+  if (!guardRespond(callId)) return;
   // ACT: 补充不为空时必须先提交补充，不能直接按旧 Prompt 确认放行。
-  if (confirmed && supplementMode.value && supplement.value.trim()) return;
+  if (confirmed && supplementMode.value && supplement.value.trim()) {
+    submitError.value = "已填写补充意见时，请先点「提交补充」，不能直接确认。";
+    return;
+  }
   submitting.value = true;
   submitError.value = "";
   try {
@@ -301,7 +368,9 @@ async function submitConfirm(confirmed: boolean) {
     submittedSkipped.value = response.data.data.skipped === true;
     submittedConfirmed.value = response.data.data.confirmed === true;
   } catch (error) {
-    submitError.value = axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : "提交回答没有完成";
+    const message = readSubmitError(error, "提交回答没有完成");
+    if (isEndedQuestionError(error, message)) closeEndedQuestion(message);
+    else submitError.value = message;
     console.warn("提交确认没有完成", error);
   } finally {
     submitting.value = false;
@@ -311,7 +380,11 @@ async function submitConfirm(confirmed: boolean) {
 async function submitSupplement() {
   const callId = props.tool.question?.callId;
   const value = supplement.value.trim();
-  if (!waiting.value || submitting.value || !canRespond.value || !callId || !value) return;
+  if (!guardRespond(callId)) return;
+  if (!value) {
+    submitError.value = "请先填写补充意见。";
+    return;
+  }
   submitting.value = true;
   submitError.value = "";
   try {
@@ -325,7 +398,9 @@ async function submitSupplement() {
     submittedSkipped.value = true;
     submittedSupplement.value = true;
   } catch (error) {
-    submitError.value = axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : "提交补充没有完成";
+    const message = readSubmitError(error, "提交补充没有完成");
+    if (isEndedQuestionError(error, message)) closeEndedQuestion(message);
+    else submitError.value = message;
     console.warn("提交补充没有完成", error);
   } finally {
     submitting.value = false;
@@ -335,12 +410,18 @@ async function submitSupplement() {
 async function submitAnswer(skip: boolean) {
   const callId = props.tool.question?.callId;
   const value = draftAnswer.value;
-  if (!waiting.value || submitting.value || (!props.toolSessionId && !props.directory) || !callId) return;
-  if (!skip && !formRules.value.length && (!value || value.length > 8000)) return;
+  if (!guardRespond(callId)) return;
+  if (!skip && !formRules.value.length && (!value || value.length > 8000)) {
+    submitError.value = !value ? "请先选择选项或填写回答，也可以点「跳过」。" : "回答不能超过 8000 字。";
+    return;
+  }
   submitting.value = true;
   submitError.value = "";
   try {
-    if (!skip && formRules.value.length && !(await formApi.value?.validate().catch(() => false))) return;
+    if (!skip && formRules.value.length && !(await formApi.value?.validate().catch(() => false))) {
+      submitError.value = "请按要求填写表单后再提交。";
+      return;
+    }
     const response = await axios.post(props.toolSessionId ? "/api/singleAgent/answer" : "/api/agent/answer", {
       ...(props.toolSessionId ? { sessionId: props.toolSessionId } : { directory: props.directory }),
       callId,
@@ -350,7 +431,9 @@ async function submitAnswer(skip: boolean) {
     submittedAnswer.value = response.data.data.answer;
     submittedSkipped.value = response.data.data.skipped === true;
   } catch (error) {
-    submitError.value = axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : "提交回答没有完成";
+    const message = readSubmitError(error, "提交回答没有完成");
+    if (isEndedQuestionError(error, message)) closeEndedQuestion(message);
+    else submitError.value = message;
     console.warn("提交回答没有完成", error);
   } finally {
     submitting.value = false;
@@ -360,9 +443,18 @@ async function submitAnswer(skip: boolean) {
 
 <style scoped lang="scss">
 .questionCard {
-  // ACT: 工作台要求全程不出现红色提示；Element Plus 的校验错误文案、错误边框和必填星号都引用
-  // --el-color-danger，在卡片范围内局部改为中性色，不影响其他界面。
-  --el-color-danger: var(--el-text-color-secondary);
+  // ACT: 工作台要求全程不出现红色提示；Element Plus 的校验错误文案、错误边框和必填星号默认用 danger 色，
+  // 在卡片范围内改为中性色，不影响其他界面。
+  :deep(.el-form-item__error),
+  :deep(.el-form-item.is-required:not(.is-no-asterisk).asterisk-left > .el-form-item__label::before) {
+    color: var(--el-text-color-secondary);
+  }
+
+  :deep(.el-form-item.is-error .el-form-item__content .el-input__wrapper),
+  :deep(.el-form-item.is-error .el-form-item__content .el-textarea__inner),
+  :deep(.el-form-item.is-error .el-form-item__content .el-select__wrapper) {
+    box-shadow: 0 0 0 1px var(--el-text-color-secondary) inset;
+  }
 
   .questionHeader {
     display: flex;

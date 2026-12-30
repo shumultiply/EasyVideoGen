@@ -12,7 +12,7 @@ A strict total duration constrains the finished video, not each generation reque
 
 ### A3.0 First Distinguish Between the “Theoretical Minimum Segment Count” and the “Actual Segment Count”
 
-**Hard per-segment limit, based on the A0.2 parsing result:**
+**Hard per-segment limit, based on the result of step 4 “Resolve the real model” in the workflow skill's main flow:**
 - Use the maximum permitted duration in the model's `durationResolutionMap`, for example, Seedance 2.0 = 15s, Seedance 2.5 = 30s, Wan 3.0 = 30s, Wan 2.7 = 15s, MiniMax-H3/H3-Max = 15s, MiniMax-Hailuo-2.3 = 6s or 10s depending on resolution, I2V-01-Director = 6s; defer to the capability table, as example values may change with suppliers.
 - When the same model has different limits for different modes or resolutions, use the permitted value for the actual mode/resolution in this request. Do not force the maximum value in the descriptor onto it.
 - Do not use a fixed 15s/30s limit to override the model's actual capability, and do not exceed the target node's actual configuration.

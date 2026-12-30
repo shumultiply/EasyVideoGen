@@ -85,11 +85,20 @@
               class="sendButton"
               :icon="generating ? IconPlayerStop : IconArrowUp"
               :disabled="deleting || (!generating && (editor?.busy || !generationPrompt || !selectedModel))"
-              :title="generating ? '停止生成' : '生成图片'"
-              :aria-label="generating ? '停止生成' : '生成图片'"
-              @click="generating ? generationController?.abort() : startGeneration().catch((error) => showNodeError(error, '图片生成失败'))" />
+              :title="generateTitle"
+              :aria-label="generateTitle"
+              @click="generating ? generationController?.abort() : startGeneration({}).catch((error) => showNodeError(error, '图片生成失败', { nodeId: id }))" />
           </div>
         </div>
+        <div v-if="generationError" class="generationFailure" role="alert">
+          <span class="generationFailureText">上次生成失败：{{ generationErrorHint }}</span>
+          <details class="generationFailureDetails">
+            <summary>技术详情</summary>
+            <pre class="generationFailureRaw">{{ generationErrorRaw }}</pre>
+          </details>
+        </div>
+        <div v-if="!generating && generationWarning" class="generateHint" role="status">{{ generationWarning }}</div>
+        <div v-if="!generating && generateBlockedReason" class="generateHint" role="status">{{ generateBlockedReason }}</div>
       </el-card>
     </template>
   </nodeSkeleton>
@@ -104,11 +113,13 @@
 import { computed, nextTick, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
 import { ElButton, ElCard, ElSelect, ElOption, ElOptionGroup, ElLoading, ElImageViewer } from "element-plus";
 import { IconPhotoAi, IconSparkles, IconArrowUp, IconPlayerStop, IconPencil, IconChevronDown } from "@tabler/icons-vue";
-import { captureProvenance, nodeSkeleton, nodeTools, normalizeModelValue, useNode, useNodeInputs, useNodeVersions, z, reportMediaTaskResult, type NodeMediaModel, type NodeImageRequest, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
+import { submitWithProvenance, nodeSkeleton, nodeTools, normalizeModelValue, useNode, useNodeInputs, useNodeVersions, z, reportMediaTaskResult, type NodeMediaModel, type NodeImageRequest, type NodeHandle, type NodeMediaCallContext, type NodeMediaAdjustment } from "@easyvideogen/nodes-scaffold/runtime";
 import { groupNodeModels } from "@easyvideogen/node-shared/groupNodeModels";
 import { dismissNodeError, showNodeError } from "@easyvideogen/node-shared/showNodeError";
+import { describeNodeError } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import { useNodeGeneration } from "@easyvideogen/node-shared/useNodeGeneration";
 import { useNodeReferences } from "@easyvideogen/node-shared/useNodeReferences";
+import { videoContinuationSchema } from "@easyvideogen/node-shared/videoSettings";
 import { useModelForm } from "@easyvideogen/node-shared/useModelForm";
 import agentEditButton from "@easyvideogen/node-shared/agentEditButton";
 import promptInput from "@easyvideogen/node-shared/promptInput";
@@ -131,7 +142,7 @@ const vLoading = ElLoading.directive;
 const { id, node, nodeProps, nodeEvent, outputs, files, ai, updateNodeInternals } = useNode({
   label: "图片生成",
 });
-const { candidateEntry, applyVersion } = useNodeVersions(outputs, "image", "IMAGE");
+const { candidateEntry, findDuplicateVersion, applyVersion } = useNodeVersions(outputs, "image", "IMAGE");
 const { getTargetSources, waitForTargetInputs } = useNodeInputs();
 type PromptModel = NonNullable<InstanceType<typeof promptInput>["$props"]["modelValue"]>;
 const data = computed(() => node.data as { prompt: string; promptModel: PromptModel; model: string; size: string; ratio: string; other: Record<string, unknown>; configCollapsed?: boolean });
@@ -153,7 +164,8 @@ data.value.other ??= {};
 const { refList, referenceMentions, materialMentions, selectMaterialReference, selectAssetReference, setReferencePreview, removeReference } = useNodeReferences();
 const { staleInputs, hasStaleInputs } = useProvenanceStatus(files);
 const models = shallowRef<NodeMediaModel[]>([]);
-const modelsLoading = ref(false);
+// ACT: 首帧也按“正在读取模型”解释，避免未配置模型与尚未加载完成被混为一谈。
+const modelsLoading = ref(true);
 const editor = ref<InstanceType<typeof imageEditor>>();
 const paintToolbar = ref<HTMLElement>();
 let disposed = false;
@@ -162,10 +174,40 @@ const previewVisible = ref(false);
 const imageWidth = ref(0);
 let generationController: AbortController | undefined;
 const generationState = useNodeGeneration(outputs, () => generationController?.abort());
-const { generating } = generationState;
+const { generating, warning: generationWarning } = generationState;
 let generation: Promise<void> | undefined;
 let modelsRequest: Promise<void> | undefined;
 const selectedModel = computed(() => models.value.find((item) => JSON.stringify([item.providerId, item.modelId]) === data.value.model));
+// ACT: 失败原因随节点数据持久化，刷新后仍能显示任务终态错误，不再只靠一次性通知。
+const failureState = computed(() => node.data as typeof node.data & { generationError?: string; generationErrorTaskId?: string });
+const generationError = computed(() => failureState.value.generationError ?? "");
+// ACT: 横幅只写清「发生了什么 + 下一步」；原始异常只折叠进技术详情。
+const generationErrorAdvice = computed(() => generationError.value ? describeNodeError(generationError.value) : undefined);
+const generationErrorHint = computed(() => generationErrorAdvice.value?.hint ?? "");
+const generationErrorRaw = computed(() => generationErrorAdvice.value?.reason ?? generationError.value);
+function setGenerationError(message: string, taskId?: string) {
+  const record = failureState.value;
+  if (!message) {
+    delete record.generationError;
+    delete record.generationErrorTaskId;
+    return;
+  }
+  record.generationError = message;
+  if (taskId) record.generationErrorTaskId = taskId;
+  else delete record.generationErrorTaskId;
+}
+// ACT: 按钮禁用原因要在节点内可见，并把同一原因作为 title/aria-label；不能只在下拉里才能发现。
+const generateBlockedReason = computed(() => {
+  if (generating.value) return "";
+  if (deleting.value) return "节点正在删除，暂时不能生成";
+  if (editor.value?.busy) return "请先完成图片标记";
+  if (modelsLoading.value) return "正在读取可用的图片模型";
+  if (!models.value.length) return "未配置可用的图片模型，请先在设置中添加图片供应商与图片模型";
+  if (!selectedModel.value) return "请选择图片模型后再生成";
+  if (!generationPrompt.value) return "请输入提示词后再生成";
+  return "";
+});
+const generateTitle = computed(() => generating.value ? "停止生成" : generateBlockedReason.value || "生成图片");
 useModelForm(data, selectedModel);
 const sizeOptions = computed(() => selectedModel.value?.imageSizes ?? []);
 const ratioOptions = computed(() => selectedModel.value?.imageRatios ?? []);
@@ -210,9 +252,13 @@ const generationPrompt = computed(() =>
 const generationInput = computed<Omit<NodeImageRequest, "directory"> | undefined>(() => {
   const choice = selectedModel.value;
   if (!choice) return;
+  const images = refList.value.flatMap(item => item.dataType === "IMAGE" && item.value ? [{ path: item.value.url, mimeType: item.value.mimeType }] : []);
+  const shotId = node.data.lineage?.shotId;
   return {
     // ACT: 账本按分镜聚合，节点若有分镜血缘就把 shotId 带进提交请求；无血缘仍按 unassigned 记账。
-    shotId: node.data.lineage?.shotId,
+    shotId,
+    targetNodeId: id,
+    purpose: shotId ? "shotKeyframe" : "asset",
     providerId: choice.providerId,
     modelId: choice.modelId,
     prompt: generationPrompt.value,
@@ -220,7 +266,8 @@ const generationInput = computed<Omit<NodeImageRequest, "directory"> | undefined
     ratio: data.value.ratio || undefined,
     other: Object.keys(data.value.other).length ? { ...data.value.other } : undefined,
     outputDirectory: `assets/${id}`,
-    images: refList.value.flatMap(item => item.dataType === "IMAGE" && item.value ? [{ path: item.value.url, mimeType: item.value.mimeType }] : []),
+    images,
+    referenceOrder: images.length ? images.map((_, index) => ({ type: "image" as const, index })) : undefined,
   };
 });
 const outputFile = computed(() => outputs.value.image?.dataType === "IMAGE" ? outputs.value.image.value : undefined);
@@ -251,13 +298,6 @@ async function refreshProviderModels(event: Event) {
   }
 }
 
-async function snapshotProvenance() {
-  const captured = await captureProvenance(getTargetSources(id, "in"), files.getWorkspaceFiles())
-    .catch(error => { console.warn("记录输入哈希失败：", error); return undefined; });
-  node.data.provenance = captured?.provenance;
-  return captured;
-}
-
 function loadModels() {
   if (modelsRequest) return modelsRequest;
   modelsLoading.value = true;
@@ -276,7 +316,7 @@ function loadModels() {
   return modelsRequest;
 }
 
-async function startGeneration() {
+async function startGeneration(context: NodeMediaCallContext = {}) {
   // 手动生成和 Agent 的 node:generateImage 都从这里进入，在预算和供应商请求之前拦截。
   if (hasLegacyInpaint.value) throw new Error(legacyInpaintError);
   if (generating.value) throw new Error("图片正在生成，请等待完成");
@@ -291,27 +331,45 @@ async function startGeneration() {
   const input = generationInput.value;
   if (!input) throw new Error("请先选择图片模型");
   const workspace = files.getWorkspaceFiles();
+  // ACT: 本次提交实际消费的引用顺序随产物版本固定，生成期间换线后重生成仍指向同一批素材。
+  const referenceOrder = refList.value.map(item => encodeURIComponent(JSON.stringify([item.source, item.sourceHandle])));
+  const submittedModel = data.value.model;
+  // ACT: 新的尝试开始后先清掉上次失败横幅；中止或成功都不会留下过期原因。
+  setGenerationError("");
   const controller = new AbortController();
   generationController = controller;
   // ACT: 工具立即返回，任务由节点持有，停止或卸载时取消。
-  generation = generationState.run(() => workspace.list()
-    .then(({ directory }) => {
-      controller.signal.throwIfAborted();
-      return ai.generateImage({ ...input, directory }, controller.signal);
-    })
-    .then(async ([result]) => {
+  generation = generationState.run(() => submitWithProvenance(getTargetSources(id, "in"), workspace, async () => {
+    const { directory } = await workspace.list();
+    controller.signal.throwIfAborted();
+    return ai.generateImage({ ...input, directory }, context, controller.signal);
+  })
+    .then(async ({ captured, result: [result] }) => {
       controller.signal.throwIfAborted();
       if (!result) throw new Error("供应商未返回图片");
-      generationState.setWarning((result as { warning?: string }).warning);
-      const captured = await snapshotProvenance();
+      const delivered = result as typeof result & { warning?: string; request?: Record<string, unknown>; adjustments?: NodeMediaAdjustment[] };
+      generationState.setWarning([delivered.warning, delivered.adjustments?.map(item => item.message).join("；")].filter(Boolean).join("；") || undefined);
+      const finalRequest = delivered.request;
+      if (finalRequest) {
+        if (typeof finalRequest.size === "string") data.value.size = finalRequest.size;
+        if (typeof finalRequest.ratio === "string") data.value.ratio = finalRequest.ratio;
+        if (finalRequest.other && typeof finalRequest.other === "object" && !Array.isArray(finalRequest.other)) data.value.other = finalRequest.other as Record<string, unknown>;
+      }
       applyVersion({ url: result.path, mimeType: result.mimeType }, "generate", "active", {
-        prompt: input.prompt, model: data.value.model, params: { ...input }, ...captured,
+        prompt: input.prompt, model: submittedModel, params: { ...input, ...(finalRequest ?? {}), ...(result.taskId ? { taskId: result.taskId } : {}), ...(result.sha256 ? { contentHash: result.sha256 } : {}) }, referenceOrder, ...captured,
       });
+      setGenerationError("");
       dismissNodeError("图片生成失败");
       await reportMediaTaskResult(result).catch(error => console.warn("图片结果通知失败", error));
     }))
     .catch((error) => {
-      if (!deleting.value && !disposed) showNodeError(error, "图片生成失败");
+      if (!deleting.value && !disposed) {
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          const taskId = typeof (error as { taskId?: unknown })?.taskId === "string" ? (error as { taskId: string }).taskId : undefined;
+          setGenerationError(generationState.error.value || "图片生成失败", taskId);
+        }
+        showNodeError(error, "图片生成失败", { nodeId: id });
+      }
     })
     .finally(() => {
       generationController = undefined;
@@ -351,16 +409,17 @@ function startEditor() {
   editor.value?.start();
 }
 
-function getConfig() {
+function getConfig(availableModels: NodeMediaModel[] = models.value) {
+  const choice = availableModels.find(item => JSON.stringify([item.providerId, item.modelId]) === data.value.model);
   return {
     config: {
-      providerId: selectedModel.value?.providerId ?? "",
-      modelId: selectedModel.value?.modelId ?? "",
+      providerId: choice?.providerId ?? "",
+      modelId: choice?.modelId ?? "",
       size: data.value.size,
       ratio: data.value.ratio,
       other: { ...data.value.other },
     },
-    models: models.value,
+    models: availableModels,
   };
 }
 
@@ -370,9 +429,9 @@ nodeTools.register({
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
-    await loadModels();
+    const available = (await ai.getMediaModels()).filter(item => item.type === "image");
     signal?.throwIfAborted();
-    return getConfig();
+    return getConfig(available);
   },
 });
 
@@ -431,7 +490,7 @@ nodeTools.register({
     provenance: z.strictObject({ shotId: z.string().trim().min(1).max(128).optional(), inputs: z.array(z.strictObject({
       nodeId: z.string().min(1), handle: z.string().optional(), kind: z.enum(["media", "text"]).optional(),
       version: z.number().int().positive().optional(), url: z.string(), sha256: z.string().optional(),
-    })) }).optional(),
+    })), continuation: videoContinuationSchema.optional() }).optional(),
     lineage: z.strictObject({
       schema: z.literal(1), lineageId: z.string().min(1), shotId: z.string().trim().min(1).max(128).optional(), role: z.string().min(1), version: z.number().int().positive(),
       derivedFrom: z.array(z.strictObject({ nodeId: z.string().min(1), version: z.number().int().positive().optional(), handle: z.string().optional() })),
@@ -441,6 +500,8 @@ nodeTools.register({
   }),
   execute({ url, mimeType, prompt: value, model, params, inputsHash, referenceOrder, provenance, lineage }) {
     if (deleting.value) throw new Error("节点正在删除，请稍后写回产物");
+    const duplicate = findDuplicateVersion({ url, mimeType }, params);
+    if (duplicate) return { version: duplicate.version, prompt: duplicate.prompt ?? value, duplicate: true };
     const normalizedModel = normalizeModelValue(model, params);
     if (model && !normalizedModel) throw new Error(`无法识别的模型值「${model}」；已保留当前配置，请使用 provider/model 或 [provider,model] 形式`);
     data.value.prompt = value;
@@ -461,7 +522,7 @@ nodeTools.register({
       prompt: value, model: model ?? data.value.model, params, inputsHash, provenance,
       ...(referenceOrder?.length ? { referenceOrder } : {}),
     });
-    return { version: entry.version, prompt: entry.prompt };
+    return { version: entry.version, prompt: entry.prompt, duplicate: entry.duplicate === true };
   },
 });
 
@@ -469,10 +530,10 @@ nodeTools.register({
   name: "generateImage",
   description: "手动启动此图片生成节点的生成并等待真实终态（通常数十秒）；成功返回 versions 与 outputs 供核对，失败抛出供应商原因。此函数只执行节点当前 Prompt；Agent 生产图片必须使用 generateImage({imagePlan|shotPlan})，不得用本函数绕过图片合同",
   parameters: z.strictObject({}),
-  async execute(_args, { signal }) {
-    signal?.throwIfAborted();
-    await startGeneration();
-    const state = await generationState.settle(generation, signal);
+  async execute(_args, context) {
+    context.signal?.throwIfAborted();
+    await startGeneration(context);
+    const state = await generationState.settle(generation, context.signal);
     if (state.status === "failed") throw new Error(state.error || "图片生成失败");
     return state;
   },
@@ -487,6 +548,42 @@ nodeTools.register({
   line-height: 28px;
   white-space: nowrap;
   cursor: default;
+}
+
+.generationFailure {
+  margin-top: 10px;
+  padding: 6px 8px;
+  max-height: 96px;
+  overflow: auto;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-radius: var(--ui-radius);
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+
+  .generationFailureDetails {
+    margin-top: 4px;
+
+    summary { cursor: pointer; }
+  }
+
+  .generationFailureRaw {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--el-text-color-secondary);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+  }
+}
+
+.generateHint {
+  margin-top: 8px;
+  color: var(--el-color-warning);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .imageContent {

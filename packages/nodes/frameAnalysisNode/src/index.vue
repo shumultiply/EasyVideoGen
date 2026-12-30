@@ -100,6 +100,7 @@ import analysisReport from "./analysisReport.vue";
 import videoPlayer from "@easyvideogen/node-video/videoPlayer";
 import promptInput from "@easyvideogen/node-shared/promptInput";
 import { groupNodeModels } from "@easyvideogen/node-shared/groupNodeModels";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 
 defineOptions({
   inheritAttrs: false,
@@ -240,8 +241,7 @@ async function warnLegacyAnalysisDirectories() {
 }
 
 function readError(error: unknown, fallback: string) {
-  const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
-  return message || (error instanceof Error ? error.message : fallback);
+  return userFacingErrorMessage(error, fallback);
 }
 
 async function loadModels() {
@@ -284,8 +284,8 @@ function uploadVideo(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   if (!file || busy.value || connected.value) return;
-  if (!file.size) return void ElMessage.error("视频文件不能为空");
-  if (!file.type.startsWith("video/") && !/\.(mp4|m4v|mov|mkv|webm|avi|ts)$/i.test(file.name)) return void ElMessage.error("请选择视频文件");
+  if (!file.size) return void ElMessage.warning("视频文件不能为空");
+  if (!file.type.startsWith("video/") && !/\.(mp4|m4v|mov|mkv|webm|avi|ts)$/i.test(file.name)) return void ElMessage.warning("请选择视频文件");
   uploadJob = importVideo(file);
 }
 
@@ -309,7 +309,7 @@ async function importVideo(file: File) {
     if (!disposed) errorMessage.value = readError(error, "视频导入失败");
   } finally {
     if (!committed && workspace && path) {
-      try { await workspace.remove(path); } catch (error) { ElMessage.error(readError(error, "未完成的视频导入清理失败")); }
+      try { await workspace.remove(path); } catch (error) { ElMessage.warning(readError(error, "未完成的视频导入清理失败")); }
     }
     uploading.value = false;
     uploadJob = undefined;
@@ -542,7 +542,7 @@ async function processVideo() {
     }
   }
   .promptHint { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--el-text-color-placeholder); font-size: 11px; line-height: 1.6; margin: 6px 0 10px; }
-  .overLimit { color: var(--el-color-danger); }
+  .overLimit { color: var(--el-color-warning); }
   .localHint { margin: 12px 0 18px; color: var(--el-text-color-secondary); font-size: 12px; }
   .promptFooter {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -572,5 +572,5 @@ async function processVideo() {
   }
   .settingHint { margin: 0; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.6; }
 }
-.errorMessage { margin: 8px 0 2px; color: var(--el-color-danger); overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; }
+.errorMessage { margin: 8px 0 2px; color: var(--el-color-warning); overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; }
 </style>

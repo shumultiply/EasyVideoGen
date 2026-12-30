@@ -10,7 +10,7 @@
         </div>
         <el-button v-if="manifestUrl" class="downloadButton" tag="a" :href="manifestUrl" download="sceneManifest.json" :icon="IconDownload" text size="small">下载清单</el-button>
       </div>
-      <el-alert v-if="manifestError" :title="manifestError" type="error" :closable="false" showIcon />
+      <el-alert v-if="manifestError" :title="manifestError" type="warning" :closable="false" showIcon />
       <el-alert v-if="result.ai?.overviewError" :title="`整段归纳未完成：${result.ai.overviewError}`" type="warning" :closable="false" showIcon />
       <el-tabs v-model="activeTab" class="reportTabs" :class="{ singleView: !result.overview }">
         <el-tab-pane label="镜头明细" name="scenes">

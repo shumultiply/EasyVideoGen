@@ -3,6 +3,16 @@
     <div class="content">
       <template v-if="selected">
         <div class="name">{{ selected.name }}</div>
+        <el-image
+          v-if="viewImageUrl"
+          class="viewImage nodrag nopan"
+          :src="viewImageUrl"
+          :previewSrcList="[viewImageUrl]"
+          previewTeleported
+          fit="contain"
+          :alt="`${selected.name} ${viewLabel}视图`"
+          @click.stop />
+        <div v-else-if="previewFailed" class="viewImage viewImageFailed">图片预览失败</div>
         <div class="anchorPreview">{{ anchorText || "（身份锚点为空，请点击编辑补全）" }}</div>
         <div class="viewLine">视图：{{ viewLabel }}<template v-if="!viewImage">（未上传）</template></div>
       </template>
@@ -23,7 +33,7 @@
         <div class="row">
           <el-button size="small" @click="openCreate">新建角色</el-button>
           <el-button size="small" :disabled="!selected" @click="openEdit">编辑</el-button>
-          <el-button size="small" type="danger" plain :disabled="!selected" @click="removeSelected">删除</el-button>
+          <el-button size="small" type="warning" plain :disabled="!selected" @click="removeSelected">删除</el-button>
         </div>
         <div class="row">
           <el-button size="small" :disabled="!selected" @click="publishToLibrary">发布到全局库</el-button>
@@ -98,11 +108,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, onMounted, reactive, ref } from "vue";
+import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import { nodeSkeleton, nodeTools, useNode, useNodeVersions, z, type NodeHandle, type NodeMediaValue } from "@easyvideogen/nodes-scaffold/runtime";
 import { IconUser } from "@tabler/icons-vue";
-import { ElButton, ElDialog, ElInput, ElMessage, ElMessageBox, ElOption, ElSelect, ElText, ElUpload, type UploadFile } from "element-plus";
+import { ElButton, ElDialog, ElImage, ElInput, ElMessage, ElMessageBox, ElOption, ElSelect, ElText, ElUpload, type UploadFile } from "element-plus";
 import { isWorkspaceConflict, workspaceConflictMessage } from "@easyvideogen/node-shared/workspaceConflict";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 
 interface CharacterAnchor {
   faceShape?: string;
@@ -169,6 +180,13 @@ const characters = ref<{ id: string; name: string; character: Character }[]>([])
 const selected = computed(() => characters.value.find(item => item.id === characterId.value)?.character ?? null);
 const viewLabel = computed(() => viewNames[view.value]);
 const viewImage = computed(() => selected.value?.references?.[view.value]);
+const previewImage = computed(() => {
+  const path = viewImage.value;
+  return path ? { url: path, mimeType: mimeTypeOf(path) } : undefined;
+});
+const previewFailed = ref(false);
+watch(previewImage, () => { previewFailed.value = false; });
+const viewImageUrl = files.useFileUrl(previewImage, () => { previewFailed.value = true; });
 
 const anchorText = computed(() => {
   if (!selected.value) return "";
@@ -200,34 +218,70 @@ function applyViewVersion(character: Character, viewKey: ViewKey, path: string):
   return { version: entry.version, created: true };
 }
 
-async function loadCharacters(keepSelection = true): Promise<AppliedView | undefined> {
+let charactersLoadId = 0;
+let charactersLoading: Promise<void> | undefined;
+
+async function loadCharactersInner(keepSelection = true): Promise<void> {
+  const loadId = ++charactersLoadId;
+  const previous = new Map(characters.value.map(item => [item.id, item]));
   const workspaceFiles = files.getWorkspaceFiles();
-  const list: { id: string; name: string; character: Character }[] = [];
+  let entries: Awaited<ReturnType<typeof workspaceFiles.list>>["entries"];
   try {
-    const { entries } = await workspaceFiles.list("assets/characters");
-    for (const entry of entries) {
-      if (entry.type !== "directory") continue;
-      try {
-        const character = await workspaceFiles.readJson<Character>(`assets/characters/${entry.name}/character.json`);
-        list.push({ id: entry.name, name: character.name ?? entry.name, character });
-      } catch {
-        // ACT：跳过损坏的角色目录，不影响其余角色加载。
-      }
-    }
+    ({ entries } = await workspaceFiles.list("assets/characters"));
   } catch {
-    // ACT：目录尚不存在视为无角色。
+    // ACT：目录暂时不可读时保留已加载角色；不能把绑定误判为未选择并清空输出。
+    return;
   }
+  const list: { id: string; name: string; character: Character }[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "directory") continue;
+    try {
+      const character = await workspaceFiles.readJson<Character>(`assets/characters/${entry.name}/character.json`);
+      list.push({ id: entry.name, name: character.name ?? entry.name, character });
+    } catch {
+      // ACT：单个角色文件暂时不可读时保留上次已加载的内容，等文件恢复后绑定与输出仍然有效。
+      const cached = previous.get(entry.name);
+      if (cached) list.push(cached);
+    }
+  }
+  if (loadId !== charactersLoadId) return;
   list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
   characters.value = list;
-  if (!keepSelection || !list.some(item => item.id === characterId.value)) {
-    if (list.length > 0 && !list.some(item => item.id === characterId.value)) {
-      characterId.value = list[0]!.id;
-    }
+  if (!keepSelection) characterId.value = "";
+}
+
+// ACT: 挂载/刷新角色列表只是读取，不自动选第一人，也不应用视图版本或改写节点输出。
+function loadCharacters(keepSelection = true): Promise<void> {
+  const task = loadCharactersInner(keepSelection);
+  charactersLoading = task;
+  const clear = () => { if (charactersLoading === task) charactersLoading = undefined; };
+  void task.then(clear, clear);
+  return task;
+}
+
+/** 等待正在读取的列表，必要时按角色 id 直接读取，支持列表返回前立即绑定指定角色。 */
+async function findCharacter(targetId: string) {
+  let target = characters.value.find(item => item.id === targetId);
+  if (target) return target;
+  if (charactersLoading) {
+    await charactersLoading.catch(() => undefined);
+    target = characters.value.find(item => item.id === targetId);
+    if (target) return target;
   }
-  return applySelected();
+  try {
+    const character = await files.getWorkspaceFiles().readJson<Character>(`assets/characters/${targetId}/character.json`);
+    const list = [...characters.value.filter(item => item.id !== targetId), { id: targetId, name: character.name ?? targetId, character }];
+    list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+    characters.value = list;
+    return list.find(item => item.id === targetId);
+  } catch {
+    return undefined;
+  }
 }
 
 function applySelected(): AppliedView | undefined {
+  // ACT: 已绑定角色但暂时不可读时保持原绑定与输出，不能按“未选择”清空。
+  if (characterId.value && !selected.value) return undefined;
   const anchor = outputs.value.anchor;
   if (anchor) anchor.value = anchorText.value;
   // ACT: 仅在标题仍是默认“角色锚点”时同步角色名；用户自定义 label 不覆盖。
@@ -389,24 +443,20 @@ async function save() {
   const workspaceFiles = files.getWorkspaceFiles();
   const id = form.id;
   const base = `assets/characters/${id}`;
+  const writtenPaths: string[] = [];
+  const previousReferences = { ...existingReferences.value };
+  let committed = false;
   try {
     await ensureDirectories(base);
-    const references: NonNullable<Character["references"]> = { ...existingReferences.value };
+    const references: NonNullable<Character["references"]> = { ...previousReferences };
     for (const viewKey of viewKeys) {
       const pending = uploads[viewKey];
       if (!pending) continue;
       const ext = pending.name.split(".").pop()?.toLowerCase() ?? "png";
-      const path = `${base}/${viewKey}.${ext}`;
-      const previous = existingReferences.value?.[viewKey];
-      if (previous && previous !== path) {
-        // ACT: 先删后写——若下方写入失败，references 会短暂指向已删旧路径，重新上传同视图即可恢复；删除失败不阻塞保存。
-        try {
-          await workspaceFiles.remove(previous);
-        } catch {
-          // ACT：旧视图文件可能已被手工删除，清理失败不阻塞保存。
-        }
-      }
+      // ACT: 新图先写版本化路径，不覆盖正式锚点；全部视图和 character.json 提交后才清理旧图。
+      const path = `${base}/${viewKey}-${crypto.randomUUID()}.${ext}`;
       await workspaceFiles.write(path, pending, false);
+      writtenPaths.push(path);
       references[viewKey] = path;
     }
     const now = Date.now();
@@ -429,12 +479,26 @@ async function save() {
       updatedAt: now,
     };
     await writeCharacterJson(character);
+    committed = true;
+    const activePaths = new Set(Object.values(references).filter((path): path is string => Boolean(path)));
+    for (const previous of Object.values(previousReferences)) {
+      if (!previous || activePaths.has(previous)) continue;
+      try { await workspaceFiles.remove(previous); }
+      catch (error) { console.warn("[characterAnchor] 清理被替换的角色视图失败", previous, error); }
+    }
     dialogVisible.value = false;
     characterId.value = id;
     await loadCharacters();
+    applySelected();
     ElMessage.success("角色已保存");
   } catch (error) {
-    ElMessage.error((error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "保存角色失败");
+    if (!committed) {
+      for (const path of writtenPaths) {
+        try { await workspaceFiles.remove(path); }
+        catch { /* ACT: 未提交的新文件清理失败不影响旧锚点与元数据保持原样。 */ }
+      }
+    }
+    ElMessage.warning(userFacingErrorMessage(error, "保存角色失败"));
   }
 }
 
@@ -449,9 +513,10 @@ async function removeSelected() {
     await files.getWorkspaceFiles().remove(`assets/characters/${characterId.value}`, true);
     characterId.value = "";
     await loadCharacters();
+    applySelected();
     ElMessage.success("角色已删除");
   } catch (error) {
-    ElMessage.error((error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "删除角色失败");
+    ElMessage.warning(userFacingErrorMessage(error, "删除角色失败"));
   }
 }
 
@@ -474,7 +539,7 @@ async function libraryRequest<T>(endpoint: string, method: "GET" | "POST" | "DEL
 }
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "操作失败";
+  return userFacingErrorMessage(error, "操作失败");
 }
 
 async function publishToLibrary() {
@@ -494,7 +559,7 @@ async function publishToLibrary() {
   }
   const directory = getDirectory?.();
   if (!directory) {
-    ElMessage.error("请先选择工作目录");
+    ElMessage.warning("请先选择工作目录");
     return;
   }
   try {
@@ -512,7 +577,7 @@ async function publishToLibrary() {
     });
     ElMessage.success("已发布到全局库");
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   }
 }
 
@@ -526,7 +591,7 @@ async function openImport() {
     importId.value = importItems.value[0]!.id;
     importVisible.value = true;
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   }
 }
 
@@ -539,9 +604,10 @@ async function confirmImport() {
     importVisible.value = false;
     characterId.value = imported.id;
     await loadCharacters();
+    applySelected();
     ElMessage.success(`已导入角色「${imported.name}」`);
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     importBusy.value = false;
   }
@@ -602,7 +668,8 @@ nodeTools.register({
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     const targetId = args.characterId ?? characterId.value;
-    const target = characters.value.find(item => item.id === targetId);
+    if (!targetId) throw new Error("请先选择角色");
+    const target = await findCharacter(targetId);
     if (!target) throw new Error(args.characterId ? `找不到角色：${args.characterId}` : "请先选择角色");
     const changed = args.name !== undefined || args.anchor !== undefined || args.prompt !== undefined || args.negativePrompt !== undefined;
     if (changed) {
@@ -629,7 +696,7 @@ nodeTools.register({
     if (args.characterId !== undefined) characterId.value = args.characterId;
     if (args.view !== undefined) view.value = args.view;
     if (changed) await loadCharacters();
-    else applySelected();
+    applySelected();
     return getConfig();
   },
 });
@@ -671,6 +738,7 @@ nodeTools.register({
     await writeCharacterJson(character);
     characterId.value = character.id;
     await loadCharacters();
+    applySelected();
     return { ...getConfig(), characterId: character.id };
   },
 });
@@ -698,13 +766,14 @@ nodeTools.register({
     view.value = viewKey;
     characterId.value = character.id;
     // ACT: 不能只写 character.json 后回读旧 active；必须复用版本链真正切到该视图的新版本。
-    const applied = await loadCharacters();
+    await loadCharacters();
+    const applied = applySelected();
     if (!applied) throw new Error("角色参考已保存，但没有生成可用的视图 active 版本");
     return { ...getConfig(), activeVersion: applied.version, versionCreated: applied.created };
   },
 });
 
-onMounted(() => loadCharacters());
+onMounted(() => { void loadCharacters(); });
 </script>
 
 <style scoped>
@@ -730,6 +799,23 @@ onMounted(() => loadCharacters());
 .viewLine {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+.viewImage {
+  display: block;
+  width: 100%;
+  height: 140px;
+  overflow: hidden;
+  border-radius: var(--el-border-radius-base, 8px);
+  background: var(--el-fill-color-light);
+  cursor: zoom-in;
+}
+.viewImageFailed {
+  display: grid;
+  place-items: center;
+  height: 140px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  cursor: default;
 }
 .panel,
 .form {

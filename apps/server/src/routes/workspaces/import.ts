@@ -10,6 +10,7 @@ import {
   PROJECT_MAX_BYTES,
   validateExtractedProject,
 } from "@/utils/workspace/projectArchive";
+import { internalWorkspaceDirectory } from "@/utils/workspace/files";
 
 const inputSchema = z.strictObject({
   directory: z.string().min(1).max(4096),
@@ -19,7 +20,8 @@ const inputSchema = z.strictObject({
 
 function projectName(value: string) {
   let name = value.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "").trim().slice(0, 80);
-  if (!name || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = "EasyVideoGen 项目";
+  // ACT: 导入落位是工作区根下的新目录；保留名（含大小写/尾点变体，尾点已在上一步裁掉）不能与内部记录同名。
+  if (!name || name.toLowerCase() === internalWorkspaceDirectory || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = "EasyVideoGen 项目";
   return name;
 }
 
@@ -97,8 +99,11 @@ export default Router().post("/", validateFields(inputSchema.shape, "query"), as
     for (const [path, content] of files) {
       signal.throwIfAborted();
       const candidate = await u.workspaceFile.resolveWorkspacePath(staging, path, true);
+      // ACT: 项目包不允许携带 .agent 内部记录（制作/会话/授权/桥账本），避免导入伪造状态。
+      u.workspaceFile.assertPublicWorkspacePath(staging, candidate.path);
       await mkdir(dirname(candidate.path), { recursive: true });
-      const target = await u.workspaceFile.resolveWorkspacePath(staging, path);
+      // 导入目标文件通常尚不存在，允许缺失父目录/文件后由 mkdir+写盘创建。
+      const target = await u.workspaceFile.resolveWorkspacePath(staging, path, true);
       await u.workspaceFile.writeWorkspaceFile(target.path, content, true);
     }
     signal.throwIfAborted();

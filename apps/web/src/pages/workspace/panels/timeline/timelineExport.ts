@@ -1,3 +1,6 @@
+import type { DeliveryContract, DeliveryIssue, DeliveryReceipt } from "./deliveryPanelHelpers";
+import type { TimelineExportFormat } from "./timelineEncoding";
+
 export interface TimelineExportWarning {
   code: string;
   message: string;
@@ -15,13 +18,152 @@ export interface TimelineExportStart {
   missingClipIds: string[];
   skippedClipIds: string[];
   canvasPath?: string;
+  /** 本次实际导出的时间轴快照 revision；用于确认导出绑定的是哪一个确认版本。 */
+  timelineRevision: string;
+  /** 服务端最终采用的目标画幅；范围导出且未显式指定时由 scoped 片段推断。 */
+  targetRatio?: string;
+  /** 入出点范围导出时的范围（tick）。 */
+  rangeStartTicks?: number;
+  rangeEndTicks?: number;
+}
+
+export interface TimelineOtioExportResult {
+  path: string;
+  clipCount: number;
+  markerCount: number;
+  warnings: string[];
+  timelineRevision: string;
+}
+
+export interface TimelineFcpxmlExportResult {
+  path: string;
+  clipCount: number;
+  warnings: string[];
+  timelineRevision: string;
+}
+
+export interface TimelineEdlExportResult {
+  path: string;
+  fileName: string;
+  format: "edl";
+  content: string;
+  eventCount: number;
+  warnings: string[];
+  timelineRevision: string;
+}
+
+export interface TimelineMltExportResult {
+  path: string;
+  fileName: string;
+  format: "mlt";
+  content: string;
+  clipCount: number;
+  warnings: string[];
+  timelineRevision: string;
+}
+
+/** 导出 EDL（CMX 3600）/ MLT XML 交换工程；与 OTIO/FCPXML 同一条只读快照与 CAS 基线。 */
+async function postInterchangeExport<T>(endpoint: string, label: string, options: {
+  directory: string;
+  canvasPath: string;
+  expectedTimelineRevision?: string;
+  signal?: AbortSignal;
+}): Promise<T> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+    body: JSON.stringify({
+      directory: options.directory,
+      canvasPath: options.canvasPath,
+      ...(options.expectedTimelineRevision ? { expectedTimelineRevision: options.expectedTimelineRevision } : {}),
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const body = await response.json().catch(() => undefined) as { code?: number; data?: T; message?: string } | undefined;
+  if (!response.ok || body?.code !== 200 || !body.data) {
+    throw new TimelineExportError(body?.message || `${label} 导出失败`, response.status);
+  }
+  return body.data;
+}
+
+export function exportTimelineEdlFile(options: { directory: string; canvasPath: string; expectedTimelineRevision?: string; signal?: AbortSignal }) {
+  return postInterchangeExport<TimelineEdlExportResult>("/api/timeline/exportEdl", "EDL", options);
+}
+
+export function exportTimelineMltFile(options: { directory: string; canvasPath: string; expectedTimelineRevision?: string; signal?: AbortSignal }) {
+  return postInterchangeExport<TimelineMltExportResult>("/api/timeline/exportMlt", "MLT", options);
+}
+
+/** 导出 FCPXML 交换工程（有限子集）；服务端只读固定画布快照，不触碰时间轴编辑。 */
+export async function exportTimelineFcpxmlFile(options: {
+  directory: string;
+  canvasPath: string;
+  expectedTimelineRevision?: string;
+  signal?: AbortSignal;
+}): Promise<TimelineFcpxmlExportResult> {
+  const response = await fetch("/api/timeline/exportFcpxml", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+    body: JSON.stringify({
+      directory: options.directory,
+      canvasPath: options.canvasPath,
+      ...(options.expectedTimelineRevision ? { expectedTimelineRevision: options.expectedTimelineRevision } : {}),
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const body = await response.json().catch(() => undefined) as { code?: number; data?: TimelineFcpxmlExportResult; message?: string } | undefined;
+  if (!response.ok || body?.code !== 200 || !body.data) {
+    throw new TimelineExportError(body?.message || "FCPXML 导出失败", response.status);
+  }
+  return body.data;
+}
+
+/** 导出 OTIO 交换工程；服务端只读固定画布快照，不触碰时间轴编辑。 */
+export async function exportTimelineOtioFile(options: {
+  directory: string;
+  canvasPath: string;
+  expectedTimelineRevision?: string;
+  signal?: AbortSignal;
+}): Promise<TimelineOtioExportResult> {
+  const response = await fetch("/api/timeline/exportOtio", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+    body: JSON.stringify({
+      directory: options.directory,
+      canvasPath: options.canvasPath,
+      ...(options.expectedTimelineRevision ? { expectedTimelineRevision: options.expectedTimelineRevision } : {}),
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const body = await response.json().catch(() => undefined) as { code?: number; data?: TimelineOtioExportResult; message?: string } | undefined;
+  if (!response.ok || body?.code !== 200 || !body.data) {
+    throw new TimelineExportError(body?.message || "OTIO 导出失败", response.status);
+  }
+  return body.data;
+}
+
+/** SSE 完成事件与任务表 completed 共用的回执载荷。 */
+export interface TimelineExportCompletedPayload {
+  outputPath?: string;
+  assetPath: string | null;
+  durationSeconds?: number;
+  hasAudio?: boolean;
+  warnings: TimelineExportWarning[];
+  reviewPath?: string;
+  decodeVerified?: boolean;
+  targetRatio?: string;
+  delivery?: DeliveryReceipt;
 }
 
 export interface TimelineExportResult extends TimelineExportStart {
   assetRegistered: boolean;
   hasAudio?: boolean;
+  /** 本次导出已通过全解码技术核验。 */
+  decodeVerified?: boolean;
   /** 审片对照页（工作区相对路径）；生成失败时缺省。 */
   reviewPath?: string;
+  /** 本次导出的交付合同核验回执；未带交付合同时缺省。 */
+  delivery?: DeliveryReceipt;
 }
 
 export type TimelineExportMissing = { clipId: string; assetPath: string };
@@ -30,13 +172,16 @@ export class TimelineExportError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly missing?: TimelineExportMissing[];
+  /** 交付合同核验失败时的回执；面板据此展示阻断项。 */
+  readonly delivery?: DeliveryReceipt;
 
-  constructor(message: string, status = 0, code?: string, missing?: TimelineExportMissing[]) {
+  constructor(message: string, status = 0, code?: string, missing?: TimelineExportMissing[], delivery?: DeliveryReceipt) {
     super(message);
     this.name = "TimelineExportError";
     this.status = status;
     this.code = code;
     this.missing = missing;
+    this.delivery = delivery;
   }
 }
 
@@ -51,6 +196,8 @@ interface ExportOptions {
   directory: string;
   /** 当前画布工作区相对路径；导出只使用该画布的时间轴。 */
   canvasPath?: string;
+  /** ACT: 用户确认导出时的时间轴 revision；服务端读取时不一致即拒绝本次导出。面板导出必须传，不允许不绑定版本。 */
+  expectedTimelineRevision: string;
   /** 第一个可导出视频片段的请求画幅（例如 9:16）；无法确认时省略。 */
   targetRatio?: string;
   requestId: string;
@@ -59,8 +206,14 @@ interface ExportOptions {
   allowMissing?: boolean;
   /** 用户已明确选择“移除无法渲染的文字并导出”。 */
   allowTextUnavailable?: boolean;
+  rangeStartTicks?: number;
+  rangeEndTicks?: number;
   width?: number;
   height?: number;
+  /** 交付编码预设；缺省时服务端保持现有 H.264 导出。 */
+  format?: TimelineExportFormat;
+  /** 手动导出的可选交付合同；不传时保持旧行为。 */
+  delivery?: DeliveryContract;
   signal: AbortSignal;
   onStart?: (start: TimelineExportStart) => void;
   onProgress?: (percent: number) => void;
@@ -73,8 +226,27 @@ function parseTimemark(value: unknown): number | undefined {
   return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
 }
 
+/** 交付核验失败的 data.issues 转成面板可直接展示的回执；零阻断项时视为没有回执。 */
+function deliveryReceiptOf(value: unknown): DeliveryReceipt | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const issues = value.flatMap(item => {
+    if (!item || typeof item !== "object") return [];
+    const record = item as { code?: unknown; severity?: unknown; message?: unknown; shotId?: unknown; path?: unknown };
+    if (typeof record.code !== "string" || typeof record.message !== "string") return [];
+    return [{
+      code: record.code,
+      severity: record.severity === "warning" ? "warning" : "error",
+      message: record.message,
+      ...(typeof record.shotId === "string" ? { shotId: record.shotId } : {}),
+      ...(typeof record.path === "string" ? { path: record.path } : {}),
+    } satisfies DeliveryIssue];
+  });
+  return issues.length ? { ok: false, issues } : undefined;
+}
+
 function errorPayload(value: unknown) {
-  const payload = value as { message?: unknown; data?: { code?: unknown; missing?: unknown } } | null;
+  const payload = value as { message?: unknown; data?: { code?: unknown; missing?: unknown; issues?: unknown } } | null;
+  const code = typeof payload?.data?.code === "string" ? payload.data.code : undefined;
   const missing = Array.isArray(payload?.data?.missing)
     ? payload.data.missing.flatMap(item => {
         if (!item || typeof item !== "object") return [];
@@ -85,8 +257,9 @@ function errorPayload(value: unknown) {
     : undefined;
   return {
     message: typeof payload?.message === "string" ? payload.message : "导出成片失败",
-    code: typeof payload?.data?.code === "string" ? payload.data.code : undefined,
+    code,
     missing,
+    delivery: code === "DELIVERY_VALIDATION_FAILED" ? deliveryReceiptOf(payload?.data?.issues) : undefined,
   };
 }
 
@@ -109,12 +282,17 @@ export async function exportTimeline(options: ExportOptions): Promise<TimelineEx
         operation: { method: "run", args: [] },
         timelineExport: {
           ...(options.canvasPath ? { canvasPath: options.canvasPath } : {}),
+          ...(options.expectedTimelineRevision ? { expectedTimelineRevision: options.expectedTimelineRevision } : {}),
           ...(options.targetRatio ? { targetRatio: options.targetRatio } : {}),
           missingClipIds: options.missingClipIds,
           allowMissing: options.allowMissing,
           allowTextUnavailable: options.allowTextUnavailable,
+          rangeStartTicks: options.rangeStartTicks,
+          rangeEndTicks: options.rangeEndTicks,
           width: options.width,
           height: options.height,
+          ...(options.format ? { format: options.format } : {}),
+          ...(options.delivery ? { delivery: options.delivery } : {}),
         },
       }),
       signal: options.signal,
@@ -131,7 +309,7 @@ export async function exportTimeline(options: ExportOptions): Promise<TimelineEx
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
     const parsed = errorPayload(payload);
-    throw new TimelineExportError(parsed.message, response.status, parsed.code, parsed.missing);
+    throw new TimelineExportError(parsed.message, response.status, parsed.code, parsed.missing, parsed.delivery);
   }
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     throw new TimelineExportError("导出响应不是事件流", response.status);
@@ -141,7 +319,7 @@ export async function exportTimeline(options: ExportOptions): Promise<TimelineEx
   const decoder = new TextDecoder();
   let buffer = "";
   let start: TimelineExportStart | undefined;
-  let completed: { assetPath: string | null; warnings: TimelineExportWarning[]; durationSeconds?: number; hasAudio?: boolean; reviewPath?: string } | undefined;
+  let completed: TimelineExportCompletedPayload | undefined;
   let failure: string | undefined;
   let done = false;
 
@@ -151,7 +329,7 @@ export async function exportTimeline(options: ExportOptions): Promise<TimelineEx
       options.onStart?.(start);
       options.onProgress?.(0);
     } else if (event === "timeline-export-done") {
-      completed = args[0] as { assetPath: string | null; warnings: TimelineExportWarning[]; durationSeconds?: number; hasAudio?: boolean; reviewPath?: string };
+      completed = args[0] as TimelineExportCompletedPayload;
       done = true;
     } else if (event === "progress") {
       const progress = args[0] as { percent?: unknown; timemark?: unknown } | undefined;
@@ -209,9 +387,12 @@ export async function exportTimeline(options: ExportOptions): Promise<TimelineEx
     assetPath: completed.assetPath ?? "",
     durationSeconds: completed.durationSeconds ?? start.durationSeconds,
     hasAudio: completed.hasAudio,
+    ...(completed.decodeVerified !== undefined ? { decodeVerified: completed.decodeVerified } : {}),
+    ...(completed.targetRatio ? { targetRatio: completed.targetRatio } : {}),
     warnings: completed.warnings ?? start.warnings,
     assetRegistered: completed.assetPath !== null,
     ...(completed.reviewPath ? { reviewPath: completed.reviewPath } : {}),
+    ...(completed.delivery ? { delivery: completed.delivery } : {}),
   };
 }
 
@@ -222,9 +403,9 @@ export interface ExportTaskSnapshot {
   error: string | null;
   result: {
     /** 准备阶段先落合同，探测/合成开始后才补 start；恢复必须两处都能拿到画布归属。 */
-    contract?: { canvasPath?: string; targetRatio?: string; allowMissing?: boolean; allowTextUnavailable?: boolean };
+    contract?: { canvasPath?: string; expectedTimelineRevision?: string; targetRatio?: string; allowMissing?: boolean; allowTextUnavailable?: boolean };
     start?: TimelineExportStart;
-    completed?: { outputPath: string; assetPath: string | null; durationSeconds: number; hasAudio: boolean; warnings: TimelineExportWarning[]; reviewPath?: string };
+    completed?: TimelineExportCompletedPayload & { outputPath: string; assetPath: string | null; durationSeconds: number; hasAudio: boolean };
   } | null;
 }
 
@@ -286,9 +467,12 @@ export async function waitForExportTask(options: Pick<ExportOptions, "directory"
         assetPath: completed.assetPath ?? "",
         durationSeconds: completed.durationSeconds,
         hasAudio: completed.hasAudio,
+        ...(completed.decodeVerified !== undefined ? { decodeVerified: completed.decodeVerified } : {}),
+        ...(completed.targetRatio ? { targetRatio: completed.targetRatio } : {}),
         warnings: completed.warnings,
         assetRegistered: completed.assetPath !== null,
         ...(completed.reviewPath ? { reviewPath: completed.reviewPath } : {}),
+        ...(completed.delivery ? { delivery: completed.delivery } : {}),
       };
     }
     if (task.status === "failed") throw new TimelineExportError(task.error || "导出成片失败");
@@ -308,5 +492,38 @@ export async function cancelExportTask(directory: string, exportTaskId: string):
       exportTaskId,
     }),
   });
-  if (!response.ok) throw new Error(`取消导出失败（HTTP ${response.status}）`);
+  if (!response.ok) {
+    // ACT: 任务在预检通过后才会登记；预检期间取消时任务中心必然查不到这条任务，按“已取消”处理而不是报失败。
+    if (response.status === 404) return;
+    throw new Error(`取消导出失败（HTTP ${response.status}）`);
+  }
+}
+
+/** 交付 finding 定向复检：服务端只读快照重建导出计划并做交付核验，不渲染、不写盘。 */
+export async function recheckDeliveryFindings(options: {
+  directory: string;
+  canvasPath: string;
+  delivery: DeliveryContract;
+  code: string;
+  signal?: AbortSignal;
+}): Promise<{ issues: DeliveryIssue[]; checkedAt: string }> {
+  const response = await fetch("/api/timeline/deliveryFindings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+    body: JSON.stringify({
+      directory: options.directory,
+      canvasPath: options.canvasPath,
+      delivery: options.delivery,
+      code: options.code,
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const body = await response.json().catch(() => undefined) as { code?: number; data?: { issues?: unknown; checkedAt?: unknown }; message?: string } | undefined;
+  if (!response.ok || body?.code !== 200 || !body.data) {
+    throw new TimelineExportError(typeof body?.message === "string" ? body.message : "复检交付问题失败", response.status);
+  }
+  return {
+    issues: deliveryReceiptOf(body.data.issues)?.issues ?? [],
+    checkedAt: typeof body.data.checkedAt === "string" ? body.data.checkedAt : new Date().toISOString(),
+  };
 }

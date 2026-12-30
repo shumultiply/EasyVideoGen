@@ -63,6 +63,8 @@ const plugin: ToolPlugin = {
         parameters: z.toJSONSchema(downloadImageSchema, { io: "input", target: "draft-07" }),
         executionMode: "sequential",
         async execute(toolCallId, params, signal) {
+          // ACT: 位置参数由宿主回调签名固定；本工具不需要调用 id，显式忽略。
+          void toolCallId;
           signal?.throwIfAborted();
           const { url } = downloadImageSchema.parse(params);
           const result = await files.importImage(url);

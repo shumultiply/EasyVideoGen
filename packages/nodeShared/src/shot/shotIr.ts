@@ -19,16 +19,43 @@ export const SHOT_IR_VERSION = 1;
 
 const nonEmpty = z.string().trim().min(1);
 
+// ACT: 数值枚举必须进入 JSON Schema（literal union 生成 anyOf/const），模型在调用前就能看到合法集合，
+// 不能只靠运行期的 refine 拒绝。
+function numberEnum<T extends readonly number[]>(values: T) {
+  const literals = values.map(value => z.literal(value)) as unknown as [z.ZodLiteral<T[number]>, ...z.ZodLiteral<T[number]>[]];
+  return z.union(literals);
+}
+
+export function subjectIdentityIssues(subjects: readonly { id: string; name?: string; attributes: readonly { key: string; value: string }[] }[]): ShotIrIssue[] {
+  const issues: ShotIrIssue[] = [];
+  for (const [index, subject] of subjects.entries()) {
+    const identities = [...new Set(subject.attributes
+      .filter(attribute => attribute.key === "characterId")
+      .map(attribute => attribute.value.trim())
+      .filter(Boolean))];
+    if (identities.length > 1) {
+      issues.push({
+        path: `subject.${index}.attributes`,
+        code: "subject_identity_conflict",
+        severity: "error",
+        message: `主体「${subject.name ?? subject.id}」声明了多个互相冲突的 characterId（${identities.join("、")}）；一个人物主体只能绑定一个角色`,
+      });
+    }
+  }
+  return issues;
+}
+
 export const shotIrSchema = z.strictObject({
   version: z.literal(SHOT_IR_VERSION),
   /** 镜头血缘键；同一镜头重生成时保持稳定。 */
   shotId: z.string().trim().min(1).optional(),
   // ACT: 纯环境/空镜没有人物主体也合法；不能为了通过 schema 强迫模型虚构主体。
   subject: z.array(z.strictObject({
-    id: nonEmpty,
+    id: nonEmpty.describe("稳定主体 ID；可以直接写角色 characterId，或用业务主体 ID 并在 attributes 中登记角色身份"),
     name: nonEmpty,
-    attributes: z.array(z.strictObject({ key: nonEmpty, value: nonEmpty })),
-  })).default([]),
+    attributes: z.array(z.strictObject({ key: nonEmpty, value: nonEmpty }))
+      .describe("主体属性 [{ key, value }]；人物身份写 { key: \"characterId\", value: \"<角色ID>\" }，不能把 characterId 写在主体顶层"),
+  })).default([]).describe("画面主体列表；人物身份用 subject.id 或 attributes 里的 characterId 关联角色，两种写法均可"),
   // ACT: 物理合同层。props 记录道具账本，environment 记录场所与人群，timeline.beats 记录每拍的手部占用与接触，
   // 让"道具在谁手里、哪只手参与接触"成为可校验的数据，而不是散文里的隐含前提。
   props: z.array(z.strictObject({
@@ -59,12 +86,8 @@ export const shotIrSchema = z.strictObject({
   shotSize: z.enum(shotTypeValues),
   cameraAngle: z.strictObject({
     /** 方位角：0° 正面，顺时针每 45° 一档。 */
-    azimuth: z.number().int().refine(value => (cameraAzimuthValues as readonly number[]).includes(value), {
-      message: `方位角必须是 ${cameraAzimuthValues.join("/")} 之一`,
-    }),
-    pitch: z.number().int().refine(value => (cameraPitchValues as readonly number[]).includes(value), {
-      message: `俯仰必须是 ${cameraPitchValues.join("/")} 之一`,
-    }),
+    azimuth: numberEnum(cameraAzimuthValues).describe(`机位方位角（度），合法值：${cameraAzimuthValues.join("、")}`),
+    pitch: numberEnum(cameraPitchValues).describe(`俯仰角（度），合法值：${cameraPitchValues.join("、")}`),
     height: z.enum(cameraHeightValues),
   }),
   cameraMove: z.strictObject({
@@ -74,9 +97,7 @@ export const shotIrSchema = z.strictObject({
     description: z.string().trim().min(1).optional(),
   }),
   optics: z.strictObject({
-    focalLengthMm: z.number().int().refine(value => (focalLengthValues as readonly number[]).includes(value), {
-      message: `焦段必须是 ${focalLengthValues.join("/")} mm 之一`,
-    }),
+    focalLengthMm: numberEnum(focalLengthValues).describe(`焦段（mm），合法值：${focalLengthValues.join("、")}`),
     depthOfField: z.enum(["shallow", "medium", "deep"]),
     focusPull: z.string().trim().min(1).optional(),
   }),
@@ -151,6 +172,8 @@ export type ShotIrValidationOptions = {
   minBeatSeconds?: number;
   /** 本次实际提交给供应商的时长；提供时要求与 timeline.durationSeconds 一致。 */
   expectedDurationSeconds?: number;
+  /** 只有显式 shotPlanCheck 才返回节拍密度等创作经验提示。 */
+  experienceHints?: boolean;
 };
 
 export type ShotIrValidation = {
@@ -227,6 +250,26 @@ export function validateShotIr(value: unknown, options: ShotIrValidationOptions 
         severity: "error",
       });
     }
+    if (beat.startSeconds >= ir.timeline.durationSeconds || beat.endSeconds > ir.timeline.durationSeconds) {
+      issues.push({
+        path: `timeline.beats.${index}`,
+        code: "beat_out_of_range",
+        message: `第 ${index + 1} 个节拍时间超出镜头时长 ${ir.timeline.durationSeconds}s`,
+        severity: "error",
+      });
+    }
+  }
+  for (const [index, action] of ir.action.entries()) {
+    if ((action.startSeconds !== undefined && action.startSeconds > ir.timeline.durationSeconds)
+      || (action.endSeconds !== undefined && action.endSeconds > ir.timeline.durationSeconds)
+      || (action.startSeconds !== undefined && action.endSeconds !== undefined && action.endSeconds <= action.startSeconds)) {
+      issues.push({
+        path: `action.${index}`,
+        code: "action_time_out_of_range",
+        message: `第 ${index + 1} 个动作的时间范围无效或超出镜头时长 ${ir.timeline.durationSeconds}s`,
+        severity: "error",
+      });
+    }
   }
 
   // ACT: 物理合同层。以下规则与前文的结构校验分离：结构合法但物理不成立的镜头，必须在生成前被拦住。
@@ -241,6 +284,7 @@ export function validateShotIr(value: unknown, options: ShotIrValidationOptions 
       severity: "error",
     });
   }
+  issues.push(...subjectIdentityIssues(ir.subject));
   const propIds = new Set((ir.props ?? []).map(prop => prop.id));
   if (propIds.size !== (ir.props ?? []).length) {
     issues.push({
@@ -255,12 +299,12 @@ export function validateShotIr(value: unknown, options: ShotIrValidationOptions 
 
   for (const [index, beat] of ir.timeline.beats.entries()) {
     const seconds = beat.endSeconds - beat.startSeconds;
-    if (seconds < minBeatSeconds - 1e-6) {
+    if (options.experienceHints && seconds < minBeatSeconds - 1e-6) {
       issues.push({
         path: `timeline.beats.${index}`,
         code: "beat_too_short",
-        message: `第 ${index + 1} 个节拍只有 ${seconds.toFixed(2)}s，低于最短 ${minBeatSeconds}s；请拆成更多段或合并动作`,
-        severity: "error",
+        message: `经验提示：第 ${index + 1} 个节拍只有 ${seconds.toFixed(2)}s，低于推荐的 ${minBeatSeconds}s；可拆成更多段或合并动作`,
+        severity: "warning",
       });
     }
     for (const [contactIndex, contact] of (beat.contacts ?? []).entries()) {
@@ -327,12 +371,12 @@ export function validateShotIr(value: unknown, options: ShotIrValidationOptions 
 
   // ACT: 节拍预算只按每 1.5s 至多一个节拍计数；它不代表已校验一拍内的动作链密度。
   const maxBeats = Math.max(2, Math.floor(ir.timeline.durationSeconds / 1.5));
-  if (ir.timeline.beats.length > maxBeats) {
+  if (options.experienceHints && ir.timeline.beats.length > maxBeats) {
     issues.push({
       path: "timeline.beats",
       code: "beat_over_budget",
-      message: `${ir.timeline.durationSeconds}s 内排了 ${ir.timeline.beats.length} 个节拍，超出 ${maxBeats} 个节拍预算；请拆成 ${Math.ceil(ir.timeline.beats.length / maxBeats)} 段，不要靠压缩每拍时长硬塞`,
-      severity: "error",
+      message: `经验提示：${ir.timeline.durationSeconds}s 内排了 ${ir.timeline.beats.length} 个节拍，超出推荐的 ${maxBeats} 个节拍预算；可拆成 ${Math.ceil(ir.timeline.beats.length / maxBeats)} 段`,
+      severity: "warning",
     });
   }
 

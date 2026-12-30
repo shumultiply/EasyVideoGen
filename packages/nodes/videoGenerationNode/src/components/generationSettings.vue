@@ -8,6 +8,11 @@
       </el-button>
     </template>
     <div class="generationSettings nodrag nopan nowheel" @pointerdown.stop @mousedown.stop @dblclick.stop @keydown.stop @wheel.stop>
+      <div class="sectionLabel">首尾帧策略</div>
+      <el-select v-model="framePolicy" :disabled="disabled" :teleported="false" aria-label="片段首尾帧策略">
+        <el-option v-for="policy in VIDEO_FRAME_POLICIES" :key="policy" :value="policy" :label="VIDEO_FRAME_LABELS[policy]" />
+      </el-select>
+      <div class="framePlanHint">{{ framePlan?.reason || "自动判断由 AI 在分镜规划时完成；也可在这里手动选择。" }}</div>
       <div v-if="modes.length" class="sectionLabel">生成模式</div>
       <el-select v-if="modes.length" v-model="mode" :disabled="disabled" :teleported="false" aria-label="视频生成模式">
         <el-option v-for="item in modes" :key="item.value" :value="item.value" :label="item.label" />
@@ -52,6 +57,8 @@ import { ElButton, ElPopover, ElSelect, ElOption, ElSwitch } from "element-plus"
 import { IconChevronDown, IconChevronUp } from "@tabler/icons-vue";
 import type { NodeMediaModel } from "@easyvideogen/nodes-scaffold/runtime";
 import modelForm from "@easyvideogen/node-shared/modelForm";
+import { ratioStyle } from "@easyvideogen/node-shared/ratioOptions";
+import { VIDEO_FRAME_POLICIES, VIDEO_FRAME_LABELS, type VideoFramePolicy, type VideoFramePlan } from "@easyvideogen/node-shared/videoSettings";
 
 const props = defineProps<{ model?: NodeMediaModel; disabled?: boolean; ratios: string[] }>();
 const settingsVisible = ref(false);
@@ -61,6 +68,15 @@ const ratio = defineModel<string>("ratio", { required: true });
 const mode = defineModel<string>("mode", { required: true });
 const generateAudio = defineModel<boolean>("generateAudio", { required: true });
 const other = defineModel<Record<string, unknown>>("other", { required: true });
+const framePlan = defineModel<VideoFramePlan | undefined>("framePlan");
+const framePlanPending = defineModel<boolean>("framePlanPending", { default: false });
+const framePolicy = computed<VideoFramePolicy>({
+  get: () => framePlan.value?.source === "manual" ? framePlan.value.strategy : "auto",
+  set: value => {
+    framePlanPending.value = value === "auto";
+    framePlan.value = value === "auto" ? undefined : { strategy: value, source: "manual", reason: `用户为此片段选择${VIDEO_FRAME_LABELS[value]}` };
+  },
+});
 const modeLabels: Record<string, string> = {
   text: "文生视频", singleImage: "单图参考", startEndRequired: "首尾帧必填", endFrameOptional: "尾帧可选", startFrameOptional: "首帧可选",
 };
@@ -74,11 +90,6 @@ const resolutions = computed(() => resolutionsFor(duration.value));
 
 function resolutionsFor(value: number | undefined) {
   return [...new Set(mappings.value.filter(item => value !== undefined && item.duration.includes(value)).flatMap(item => item.resolution))];
-}
-
-function ratioStyle(value: string) {
-  const [width = 1, height = 1] = value.split(":").map(Number);
-  return { width: `${16 * Math.min(width / height, 1)}px`, height: `${16 * Math.min(height / width, 1)}px` };
 }
 </script>
 
@@ -105,6 +116,8 @@ function ratioStyle(value: string) {
     font-size: 12px;
     font-weight: 500;
   }
+
+  .framePlanHint { margin: -7px 0 14px; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
 
   > .el-select { margin-bottom: 14px; }
 

@@ -9,3 +9,5 @@ export {
 } from "./compileShotPrompt.ts";
 export type { CompileShotPromptInput, CompileShotPromptResult, ShotRef } from "./compileShotPrompt.ts";
 export * from "./dialects/index.ts";
+export { promptMaterialIdentity } from "./promptMaterial.ts";
+export type { PromptMaterialIdentityInput, PromptMaterialOrderEntry, PromptMaterialReference } from "./promptMaterial.ts";

@@ -9,6 +9,8 @@ import { error, success } from "@/lib/responseFormat";
 const router = Router();
 
 export default router.put("/", validateFields({ name: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), enabled: z.boolean() }), async (req, res) => {
+  // ACT: 全局管理中间件之外的兜底守卫，单独挂载/复用时也不能绕过管理凭证。
+  u.mcpControl.assertManagementRequest(req);
   const { name, enabled } = req.body as { name: string; enabled: boolean };
   const nodesDirectory = resolve(dirname(u.conf.path), "nodes");
   const file = await lstat(resolve(nodesDirectory, `${name}.umd.js`)).catch((err: NodeJS.ErrnoException) => {

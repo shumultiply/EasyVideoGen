@@ -1,33 +1,24 @@
 import type { Evidence, TargetEvidence } from "./collector";
+import { sanitizeReportWithFences } from "./reportSanitize";
+import { formatReportTime } from "./reportClock";
 
 // ACT: 服务端发布不做 HTML 渲染，只做字符级清洗，不依赖 markdownDom()/DOMPurify（两者要浏览器 DOM）。
 
-const dangerousTags = /<(script|iframe|object|embed|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-const dangerousHref = /\]\(\s*(?:javascript|data|vbscript|file):[^)\s]*\s*\)/gi;
-// 外链补 rel：只处理裸写或已带属性的 <a>，不重写模型链接语法。
-const anchorTag = /<a\b([^<>]*)>/gi;
-
 export function sanitizeReport(markdown: string) {
-  return markdown
-    .replace(/```[\s\S]*?```/g, block => block.replace(dangerousTags, ""))
-    .replace(dangerousTags, "")
-    .replace(dangerousHref, "]")
-    .replace(anchorTag, (tag, attributes: string) => {
-      const clean = attributes.replace(/\s+rel\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-      return `<a${clean} rel="noopener noreferrer">`;
-    });
+  // ACT: 围栏内是示例代码，按只读转移文本输出；正文仍做标签与链接清洗。
+  return sanitizeReportWithFences(markdown);
 }
 
-const pad = (value: number) => String(value).padStart(2, "0");
-
+// ACT: 报告时间按项目时区（缺省 Asia/Shanghai）格式化并显示偏移，同一时刻在不同宿主时区一致。
 function stamp(iso: string) {
-  const date = new Date(iso);
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatReportTime(iso);
 }
 
 function describe(target: TargetEvidence) {
   if (target.coverage === "failed") {
-    const code = target.reason === "blocked" ? "需要登录" : target.reason === "network" ? "网络错误" : target.reason === "unsupported" ? "不支持的内容类型" : `HTTP ${target.statusCode}`;
+    const code = target.reason === "blocked"
+      ? (target.statusCode === 401 || target.statusCode === 403 ? "平台拒绝访问（需要登录/授权或浏览器会话）" : "需要登录")
+      : target.reason === "network" ? "网络错误" : target.reason === "unsupported" ? "不支持的内容类型" : `HTTP ${target.statusCode}`;
     return `${target.id} 失败（${code}）`;
   }
   const change = target.changed === null ? "已建立基线" : target.changed ? "内容有变化" : "内容无变化";

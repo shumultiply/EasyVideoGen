@@ -34,8 +34,9 @@ export async function createAgentModel(providerId: string, modelId: string, thin
   const configured = getAgentModelConfiguration(providerId, modelId, thinkingLevel);
   const { provider, model, baseUrl } = configured;
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
-  // ACT: 只继承 SDK 目录已知的输入能力；目录未命中的兼容模型按文本注册元数据，不伪造视觉支持。
-  // 图片是否真正注入由 run() 按同一能力判断：未知模型会尝试发送并给出明确的不确定提示，不从文件名猜图。
+  // ACT: 目录已声明的按声明注册；目录未命中的兼容模型按“尝试发送图片”注册。真实多模态端点（如 v4-flash）
+  // 常不在目录里，静默丢图会让媒体审查/看图永远看不到证据；未声明时 runtime 会标注“可能不可见”，
+  // 端点确实不支持时由供应商报错，而不是在这里替用户判定不支持。
   const imageInput = getModelImageInput(providerId, model.id);
   runtime.registerProvider(providerId, {
     api: provider.protocol,
@@ -44,8 +45,8 @@ export async function createAgentModel(providerId: string, modelId: string, thin
       // ACT: 有思考档位时按推理模型注册；无推理能力的模型保持关闭。
       id: model.id, name: model.label, reasoning: configured.thinkingLevel === undefined ? false : model.reasoning, thinkingLevelMap: model.thinkingLevelMap,
       compat: configured.thinkingLevel === undefined ? { ...model.compat, supportsMidConvoEffort: false } : model.compat,
-      // ACT: 继承目录声明；未知模型不声明视觉，避免把兼容端点一律当成视觉模型；图片注入仍会尝试并提示不确定。
-      input: imageInput === "supported" ? ["text", "image"] : ["text"],
+      // ACT: 只有显式声明 unsupported 才按纯文本注册；supported/unknown 都要真正把图片发给模型。
+      input: imageInput === "unsupported" ? ["text"] : ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: model.contextWindow, maxTokens: model.maxOutputTokens,
     }],

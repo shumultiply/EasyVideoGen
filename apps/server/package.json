@@ -12,6 +12,7 @@
     "./modelReasoning": "./src/lib/modelReasoning.ts",
     "./mcp": "./src/utils/mcp/runtime.ts",
     "./browser": "./src/utils/browser/index.ts",
+    "./browser/localHost": "./src/utils/browser/localHost.ts",
     "./agent/types": "./src/agent/runtime/types.ts",
     "./singleAgent/types": "./src/utils/singleAgent/types.ts",
     "./workbench": "./src/workbench/index.ts",

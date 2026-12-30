@@ -49,7 +49,7 @@
             <el-input v-if="promptExpanded" :modelValue="providerPrompt" type="textarea" :rows="10" resize="none" readonly aria-label="供应商开发提示词" />
           </details>
         </section>
-        <el-alert v-if="formError" class="formError" :title="formError" type="error" :closable="false" showIcon />
+        <el-alert v-if="formError" class="formError" :title="formError" type="warning" :closable="false" showIcon />
       </div>
     </el-scrollbar>
     <template #footer>
@@ -174,7 +174,7 @@ async function copyPrompt() {
     await writeClipboardText(providerPrompt);
     ElMessage.success("提示词已复制，发给其他 AI 后跟着回答问题即可");
   } catch {
-    ElMessage.error("复制失败，请展开「查看完整提示词」后手动复制");
+    ElMessage.warning("复制失败，请展开「查看完整提示词」后手动复制");
   }
 }
 </script>

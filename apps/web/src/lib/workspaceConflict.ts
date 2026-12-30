@@ -1,1 +1,1 @@
-export { isWorkspaceConflict, workspaceConflictActions, workspaceConflictMessage } from "@easyvideogen/node-shared/workspaceConflict";
+export { isWorkspaceConflict, workspaceBaselineMissingMessage, workspaceConflictActions, workspaceConflictCode, workspaceConflictMessage } from "@easyvideogen/node-shared/workspaceConflict";

@@ -30,6 +30,51 @@ export function detectMimeType(bytes: Uint8Array, fallback: string) {
   return ({ "image/jpg": "image/jpeg", "audio/mp3": "audio/mpeg", "audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/x-flac": "audio/flac" } as Record<string, string>)[mimeType] ?? mimeType;
 }
 
+function asciiAt(bytes: Uint8Array, offset: number, length: number) {
+  if (offset + length > bytes.byteLength) return "";
+  let text = "";
+  for (let index = 0; index < length; index++) text += String.fromCharCode(bytes[offset + index]!);
+  return text;
+}
+
+function pngHasAlpha(bytes: Uint8Array) {
+  let offset = 8;
+  while (offset + 12 <= bytes.byteLength) {
+    const length = ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0;
+    const type = asciiAt(bytes, offset + 4, 4);
+    const colorType = offset + 18 <= bytes.byteLength ? bytes[offset + 17]! : -1;
+    if (type === "IHDR" && (colorType === 4 || colorType === 6)) return true;
+    if (type === "tRNS") return true;
+    if (type === "IDAT" || type === "IEND") break;
+    offset += 12 + length;
+  }
+  return false;
+}
+
+function webpHasAlpha(bytes: Uint8Array) {
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const type = asciiAt(bytes, offset, 4);
+    const length = (bytes[offset + 4]! | (bytes[offset + 5]! << 8) | (bytes[offset + 6]! << 16) | (bytes[offset + 7]! << 24)) >>> 0;
+    if (type === "ALPH") return true;
+    if (type === "VP8X" && offset + 9 <= bytes.byteLength) return (bytes[offset + 8]! & 0x10) !== 0;
+    if (type === "VP8L" && offset + 13 <= bytes.byteLength) {
+      const bits = (bytes[offset + 9]! | (bytes[offset + 10]! << 8) | (bytes[offset + 11]! << 16) | (bytes[offset + 12]! << 24)) >>> 0;
+      return ((bits >>> 28) & 1) === 1;
+    }
+    offset += 8 + length + (length & 1);
+  }
+  return false;
+}
+
+/** 只读容器头部判断图片是否带透明通道；透明图不能盲目转成 JPEG。 */
+export function imageHasAlpha(bytes: Uint8Array, mimeType?: string) {
+  const type = mimeType ?? detectMimeType(bytes, "");
+  if (type === "image/png") return pngHasAlpha(bytes);
+  if (type === "image/webp") return webpHasAlpha(bytes);
+  return type === "image/gif";
+}
+
 async function waitForMetadata<T>(value: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return value;
   let abort: (() => void) | undefined;
@@ -90,7 +135,10 @@ async function loadPriceReference(cwd: string, reference: MediaReference, mediaT
   signal?.throwIfAborted();
   const info = await stat(path);
   signal?.throwIfAborted();
-  if (!info.isFile() || !info.size || info.size > 100 * 1024 * 1024) throw new Error("参考媒体须为不超过 100 MB 的非空文件");
+  if (!info.isFile() || !info.size) throw new Error(`参考媒体 ${reference.path} 为空或不是文件，请重新选择`);
+  if (info.size > 100 * 1024 * 1024) {
+    throw new Error(`参考文件 ${reference.path} 为 ${(info.size / 1024 / 1024).toFixed(1)} MB，超过 100 MB 上限，请压缩或缩小后重试`);
+  }
   const config = JSON.stringify(conf.get("settings", {}).ffmpeg ?? {});
   const key = JSON.stringify([path, reference.mimeType, mediaType, config]);
   const revision = `${info.mtimeMs}:${info.ctimeMs}:${info.size}`;

@@ -38,26 +38,55 @@
     <teleport v-for="target in draftMentionTargets" :key="target.key" :to="target.element"><mentionThumbnail v-bind="mentionThumbnailProps(target.mention)" :directory="directory"><icon-photo :size="14" /></mentionThumbnail></teleport>
     <mentionContent ref="draftMentionPreview" :mentions="draftMentions" :directory="directory" removable @remove="removeDraftMention" />
     <div class="senderActions">
+      <el-button v-if="showScrollToLatest" class="scrollToLatestButton" text size="small" aria-label="回到最新消息" title="回到最新消息" @click="emit('scrollToLatest')">
+        <icon-arrow-down :size="14" aria-hidden="true" /><span>回到最新</span>
+      </el-button>
       <modelPopover v-model="selectedModel" v-model:reasoningEffort="reasoningEffort" media :active="active" :disabled="disabled || running || submitting || voiceActive" />
-      <el-button
-        class="unattendedToggle"
-        :class="{ active: unattended }"
-        text
-        :disabled="locked"
-        :aria-pressed="unattended"
-        :aria-label="translate(unattended ? '关闭无人值守' : '开启无人值守')"
-        :title="unattended ? '无人值守已开启：自动采用推荐、自动确认常规生成与最终 Prompt，并追到最终成片；遇到必须人工确认或硬阻断时会以未完成结束。点击关闭' : '开启无人值守：自动完成常规选择、最终 Prompt 与导出，仍受条数上限、缺失素材、外部认证等硬阻断'"
-        @click="unattended = !unattended">
+      <el-button class="unattendedToggle" :class="{ active: unattended }" text :disabled="locked" :aria-pressed="unattended" :aria-label="translate(unattended ? '关闭无人值守' : '开启无人值守')" :title="unattended ? '无人值守已开启：按当前有效要求自动推进；遇到必须人工确认或硬阻断时会停下。点击关闭' : '开启无人值守：按当前有效要求自动完成常规选择与最终 Prompt，仍受条数上限、缺失素材、外部认证等硬阻断'" @click="unattended = !unattended">
         <span class="unattendedToggleContent">
           <icon-robot :size="16" aria-hidden="true" />
           <span class="unattendedToggleText">{{ translate("无人值守") }}</span>
         </span>
       </el-button>
+      <el-popover v-model:visible="moreVisible" trigger="click" placement="top-end" :width="queuedMessages?.length ? 300 : 232" :showArrow="false" popper-class="agentMorePopover">
+        <template #reference>
+          <el-button class="moreButton" text circle :aria-label="moreButtonLabel" :aria-expanded="moreVisible" title="更多：附件、技能、排队与接管">
+            <icon-plus :size="18" />
+          </el-button>
+        </template>
+        <div class="moreMenu" role="group" aria-label="更多操作">
+          <button class="moreAction" type="button" :disabled="locked || running" aria-label="添加附件" :title="running ? '生成期间仅支持发送文字' : '添加附件'" @click="attachmentInput?.click()">
+            <icon-paperclip :size="16" aria-hidden="true" /><span>上传附件</span>
+          </button>
+          <button class="moreAction" type="button" :disabled="locked || running || !directory" aria-label="选择技能" title="选择技能" @click="openSkills">
+            <icon-book :size="16" aria-hidden="true" /><span>技能</span>
+          </button>
+          <div v-if="queuedMessages?.length" class="moreQueue" role="group" aria-label="排队消息">
+            <div class="moreQueueTitle">排队消息</div>
+            <div v-for="message in queuedMessages" :key="message.id" class="moreQueueItem">
+              <p class="moreQueueContent" :title="message.content">{{ message.content }}</p>
+              <div class="moreQueueActions">
+                <button type="button" class="moreQueueAction" :disabled="queueLocked || queueAction?.id === message.id" title="发送引导，按这条消息继续当前任务，已完成的操作不会撤销" @click="emit('queueAction', message, 'steer')">引导</button>
+                <button type="button" class="moreQueueAction" :disabled="queueLocked || queueAction?.id === message.id" title="取回到输入框" @click="emit('queueAction', message, 'edit')">编辑</button>
+                <button type="button" class="moreQueueAction" :disabled="queueLocked || queueAction?.id === message.id" title="删除排队消息" @click="emit('queueAction', message, 'delete')">删除</button>
+              </div>
+            </div>
+          </div>
+          <button v-if="following" class="moreAction" type="button" :disabled="takingOver" aria-label="接管任务" title="接管后原窗口将失权并转为只读跟随" @click="takeOverFromMenu">
+            <icon-switch-horizontal :size="16" aria-hidden="true" /><span>{{ takingOver ? "正在接管…" : "接管任务" }}</span>
+          </button>
+          <div class="moreItem moreUsage">
+            <span class="moreItemLabel"><icon-chart-pie :size="16" aria-hidden="true" />上下文用量</span>
+            <contextUsagePopover v-model:visible="contextMenuVisible" :usage="contextUsage" :stats="stats" :contextWindow="contextWindow" :disabled="voiceActive" />
+          </div>
+        </div>
+      </el-popover>
       <input ref="attachmentInput" type="file" :accept="attachmentAccept" multiple hidden :disabled="locked || running" @change="selectAttachments" />
-      <el-button text circle :disabled="locked || running" aria-label="添加附件" :title="running ? '生成期间仅支持发送文字' : '添加附件'" @click="attachmentInput?.click()"><icon-paperclip :size="16" /></el-button>
-      <skillMenu ref="skillMenuRef" :directory="directory" :active="active" :disabled="locked || running || !directory" :query="skillQuery" :editor="senderElement" @select="selectSkill" @dismiss="skillQuery = undefined" />
       <el-button class="voiceButton" :class="{ voiceActive }" text circle :disabled="!voiceSupported || (!voiceActive && locked)" :aria-label="voiceButtonLabel" :aria-pressed="voiceActive" :title="voiceButtonLabel" @click="voiceActive ? cancelVoiceInput() : startVoiceInput()"><icon-microphone :size="18" /></el-button>
-      <contextUsagePopover v-model:visible="contextMenuVisible" :usage="contextUsage" :stats="stats" :contextWindow="contextWindow" :disabled="voiceActive" />
+      <el-button v-if="running" text :disabled="stopping || changingExecution" :loading="changingExecution" :title="executionStatus === 'running' || !executionStatus ? '当前操作完成后暂停，不取消已提交的生成任务' : '继续执行任务'" @click="executionStatus === 'running' || !executionStatus ? emit('pause') : emit('resume')">
+        {{ executionStatus === 'running' || !executionStatus ? '暂停' : '继续' }}
+      </el-button>
+      <skillMenu ref="skillMenuRef" class="skillMenuHost" :directory="directory" :active="active" :disabled="locked || running || !directory" :query="skillQuery" :editor="senderElement" @select="selectSkill" @dismiss="skillQuery = undefined" />
       <el-button class="sendButton" type="primary" circle :disabled="running ? stopping : locked" :aria-label="!running && canvasWaiting ? '正在等待画布就绪' : running ? '停止生成' : sendLabel" :title="!running && canvasWaiting ? '正在等待画布就绪，预计 2 秒' : running ? '停止生成' : sendTitle" @click="running ? emit('stop') : submitDraft()"><icon-player-stop-filled v-if="running" :size="14" /><icon-arrow-up v-else :size="16" /></el-button>
     </div>
   </div>
@@ -65,11 +94,11 @@
 
 <script setup lang="ts">
 import { locale, t, translate } from "@easyvideogen/i18n/vue";
-import { computed, ref, shallowRef, watch } from "vue";
-import { IconArrowUp, IconMicrophone, IconPaperclip, IconPhoto, IconPlayerStopFilled, IconRobot } from "@tabler/icons-vue";
+import { computed, nextTick, ref, shallowRef, watch } from "vue";
+import { IconArrowDown, IconArrowUp, IconBook, IconChartPie, IconMicrophone, IconPaperclip, IconPhoto, IconPlayerStopFilled, IconPlus, IconRobot, IconSwitchHorizontal } from "@tabler/icons-vue";
 import { ElMessage } from "element-plus";
 import { getReadableFileMimeType, readableFileAccept } from "@easyvideogen/server/documentFormats";
-import type { AgentContext, AgentMention, AgentStats } from "@easyvideogen/server/agent/types";
+import type { AgentContext, AgentMention, AgentQueuedMessage, AgentStats } from "@easyvideogen/server/agent/types";
 import modelPopover from "@/components/modelPopover.vue";
 import skillMenu from "../skillMenu.vue";
 import mentionContent from "../mentionContent.vue";
@@ -83,8 +112,8 @@ import useVoiceInput from "./useVoiceInput";
 import xSender, { type AnyTagProps } from "x-sender";
 import "x-sender/lib/XSender.css";
 
-const props = defineProps<{ active: boolean; canvasWaiting: boolean; disabled: boolean; busy: boolean; remoteRunning: boolean; stopping: boolean; submitting: boolean; deletingId?: string; directory?: string; contextUsage?: AgentContext; stats?: AgentStats; contextWindow: number }>();
-const emit = defineEmits<{ submit: [mode?: "steer" | "followUp"]; stop: [] }>();
+const props = defineProps<{ active: boolean; canvasWaiting: boolean; disabled: boolean; busy: boolean; remoteRunning: boolean; stopping: boolean; submitting: boolean; deletingId?: string; directory?: string; contextUsage?: AgentContext; stats?: AgentStats; contextWindow: number; executionStatus?: "running" | "pausing" | "paused"; changingExecution?: boolean; following?: boolean; takingOver?: boolean; queuedMessages?: AgentQueuedMessage[]; queueLocked?: boolean; queueAction?: { id: string; type: "steer" | "delete" | "edit" }; showScrollToLatest?: boolean }>();
+const emit = defineEmits<{ submit: [mode?: "steer" | "followUp"]; stop: []; pause: []; resume: []; takeOver: []; queueAction: [message: AgentQueuedMessage, action: "steer" | "delete" | "edit"]; scrollToLatest: [] }>();
 const selectedModel = defineModel<string>("selectedModel", { required: true });
 const reasoningEffort = defineModel<string>("reasoningEffort", { required: true });
 const editingId = defineModel<string>("editingId");
@@ -109,6 +138,8 @@ const senderHeight = ref(44);
 const senderMaxHeight = ref(Math.max(44, window.innerHeight / 2));
 let senderResize: { pointerId: number; y: number; height: number } | undefined;
 const contextMenuVisible = ref(false);
+const moreVisible = ref(false);
+const moreButtonLabel = "更多操作";
 const running = computed(() => props.busy || props.remoteRunning);
 const locked = computed(() => props.disabled || props.canvasWaiting || props.submitting || props.stopping || props.deletingId !== undefined || restoringAttachment.value || voiceActive.value);
 const sendLabel = computed(() => running.value ? "引导当前任务" : editingId.value ? "重发消息" : "发送消息");
@@ -121,6 +152,7 @@ const { voiceSupported, voiceState, voiceText, voiceActive, voiceButtonLabel, vo
   locked: () => locked.value,
   onStart() {
     skillQuery.value = undefined;
+    moreVisible.value = false;
     contextMenuVisible.value = false;
   },
 });
@@ -136,15 +168,21 @@ watch([locale, placeholder], () => {
 });
 watch([locked, () => props.active], ([locked, active]) => {
   if (!active || locked) resetAttachmentDrag();
+  if (!active || locked) moreVisible.value = false;
   if (!active || locked) sender?.disable();
   else sender?.enable();
 });
 watch(() => props.active, active => {
+  if (!active) moreVisible.value = false;
   if (!active) contextMenuVisible.value = false;
 }, { flush: "sync" });
+watch(moreVisible, visible => {
+  if (!visible) contextMenuVisible.value = false;
+});
 watch(running, value => {
   if (!value) return;
   resetAttachmentDrag();
+  moreVisible.value = false;
   skillQuery.value = undefined;
 });
 
@@ -186,6 +224,19 @@ function handleSenderKeydown(event: KeyboardEvent) {
 
 async function removeDraftMention(id: string) {
   if (!locked.value) await sender?.removeMention([id]);
+}
+
+async function openSkills() {
+  if (!props.active) return;
+  moreVisible.value = false;
+  skillQuery.value = "";
+  await nextTick();
+  sender?.focus("last");
+}
+
+function takeOverFromMenu() {
+  moreVisible.value = false;
+  emit("takeOver");
 }
 
 async function selectSkill(name: string) {
@@ -293,7 +344,7 @@ async function restoreTextAttachment(index: number) {
     await instance.setText(`${instance.isEmpty(false) ? "" : "\n"}${text}`);
     if (sender === instance) draftAttachments.value = draftAttachments.value.filter(item => item !== attachment);
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "还原文本附件失败，请重试");
+    ElMessage.warning(error instanceof Error ? error.message : "还原文本附件失败，请重试");
   } finally {
     restoringAttachment.value = false;
   }
@@ -664,18 +715,6 @@ defineExpose({ getDraft, clearDraft, fillPrompt, fillQueuedMessage, editMessage,
         margin-right: auto;
       }
 
-      .contextButton {
-        width: 24px;
-        height: 24px;
-        flex-shrink: 0;
-        margin: 0;
-        padding: 0;
-
-        &.is-text {
-          background-color: transparent;
-        }
-      }
-
       .unattendedToggle {
         height: 28px;
         flex-shrink: 0;
@@ -717,6 +756,32 @@ defineExpose({ getDraft, clearDraft, fillPrompt, fillQueuedMessage, editMessage,
         }
       }
 
+      .moreButton {
+        width: 28px;
+        height: 28px;
+        flex-shrink: 0;
+        padding: 0;
+        color: var(--el-text-color-secondary);
+
+        &:hover {
+          color: var(--el-color-primary);
+        }
+      }
+
+      .scrollToLatestButton {
+        height: 28px;
+        flex-shrink: 0;
+        margin: 0;
+        padding: 0 6px;
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+      }
+
+      // ACT: 技能菜单改由“+ 更多”里的“技能”项打开，隐藏自带触发按钮，保留组件实例与键盘通道。
+      .skillMenuHost .skillButton {
+        display: none;
+      }
+
       .sendButton {
         width: 34px;
         height: 34px;
@@ -724,6 +789,150 @@ defineExpose({ getDraft, clearDraft, fillPrompt, fillQueuedMessage, editMessage,
         margin: 0;
         border: none;
       }
+    }
+  }
+}
+
+.el-popover.agentMorePopover {
+  --el-popover-padding: 6px;
+
+  .moreMenu {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .moreItem {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 0 6px;
+    border-radius: 6px;
+    color: var(--el-text-color-primary);
+    font-size: 13px;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--el-fill-color-light);
+    }
+
+    &.moreUsage {
+      cursor: default;
+
+      &:hover {
+        background: transparent;
+      }
+    }
+  }
+
+  .moreItemLabel {
+    display: inline-flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .moreAction {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--el-text-color-primary);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+
+    &:hover:not(:disabled), &:focus-visible {
+      background: var(--el-fill-color-light);
+    }
+
+    &:disabled {
+      color: var(--el-text-color-disabled);
+      cursor: not-allowed;
+    }
+  }
+
+  // ACT: 排队消息的可见性保留在队列区，引导/编辑/删除控制集中到输入区更多菜单，避免正文旁常驻操作条。
+  .moreQueue {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px 0;
+    border-top: 1px solid var(--el-border-color-lighter);
+    border-bottom: 1px solid var(--el-border-color-lighter);
+  }
+
+  .moreQueueTitle {
+    padding: 0 6px;
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+    line-height: 20px;
+  }
+
+  .moreQueueItem {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: var(--el-fill-color-extra-light);
+  }
+
+  .moreQueueContent {
+    margin: 0;
+    overflow: hidden;
+    color: var(--el-text-color-regular);
+    font-size: 12px;
+    line-height: 18px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .moreQueueActions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .moreQueueAction {
+    padding: 2px 6px;
+    border: 1px solid var(--el-border-color-lighter);
+    border-radius: 4px;
+    background: var(--el-bg-color);
+    color: var(--el-text-color-regular);
+    font: inherit;
+    font-size: 12px;
+    line-height: 16px;
+    cursor: pointer;
+
+    &:hover:not(:disabled),
+    &:focus-visible {
+      border-color: var(--el-color-primary-light-5);
+      color: var(--el-color-primary);
+    }
+
+    &:disabled {
+      color: var(--el-text-color-disabled);
+      cursor: not-allowed;
+    }
+  }
+
+  .contextButton {
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    margin: 0;
+    padding: 0;
+
+    &.is-text {
+      background-color: transparent;
     }
   }
 }

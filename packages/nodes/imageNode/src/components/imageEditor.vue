@@ -304,7 +304,7 @@ async function saveMark() {
   if (busy.value) return;
   commitText();
   if (!hasDrawing.value) return;
-  if (!nodeTypes?.value?.["remote-imageNode"]) return void ElMessage.error("请先启用图片节点插件");
+  if (!nodeTypes?.value?.["remote-imageNode"]) return void ElMessage.warning("请先启用图片节点插件");
   const controller = operation = new AbortController();
   busy.value = true;
   const id = crypto.randomUUID();
@@ -334,10 +334,10 @@ async function saveMark() {
     });
     cancel();
   } catch (error) {
-    if (!controller.signal.aborted) showNodeError(error, "标记保存失败");
+    if (!controller.signal.aborted) showNodeError(error, "标记保存失败", { nodeId: node.id });
   } finally {
     if (!committed && workspace) await workspace.remove(`assets/${id}`, true).catch(error => {
-      if (error?.response?.data?.data?.code !== "ENOENT") showNodeError(error, "标记临时文件清理失败");
+      if (error?.response?.data?.data?.code !== "ENOENT") showNodeError(error, "标记临时文件清理失败", { nodeId: node.id });
     });
     operation = undefined;
     busy.value = false;

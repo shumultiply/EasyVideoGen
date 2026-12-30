@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { readExportJob, type ExportJobRecord } from "@easyvideogen/node-shared/exportJobView";
 import { getEasyVideoGenDatabase } from "@/utils/database";
 
 export type ExportTaskStatus = "pending" | "running" | "succeeded" | "failed" | "canceled";
@@ -154,4 +155,12 @@ export async function cancelExportTask(id: string, workspace: string) {
 
 export function releaseExportTask(id: string) {
   activeExports.delete(id);
+}
+
+/**
+ * 作业读模型：把现有任务表投影成紧凑只读视图，人工端与代理端口径一致。
+ * ACT: 只读投影不写源文件；未知作业返回结构化失败，重放同 opId 不新增产物。
+ */
+export function readExportJobView(ledger: readonly ExportJobRecord[], input: { jobId: string; requester: "manual" | "agent" }) {
+  return readExportJob(ledger, input);
 }

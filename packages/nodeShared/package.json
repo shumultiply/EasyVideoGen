@@ -12,6 +12,7 @@
     "./staleProvenanceBadge": "./src/components/staleProvenanceBadge.vue",
     "./modelForm": "./src/components/modelForm.vue",
     "./showNodeError": "./src/showNodeError.ts",
+    "./nodeErrorAdvice": "./src/nodeErrorAdvice.ts",
     "./useNodeReferences": "./src/useNodeReferences.ts",
     "./useNodeGeneration": "./src/useNodeGeneration.ts",
     "./useProvenanceStatus": "./src/useProvenanceStatus.ts",
@@ -22,7 +23,29 @@
     "./resourceName": "./src/resourceName.ts",
     "./agentEditButton": "./src/agentEditButton.vue",
     "./shot": "./src/shot/index.ts",
-    "./timeline": "./src/timeline/index.ts"
+    "./timeline": "./src/timeline/index.ts",
+    "./agentBridgeProtocol": "./src/agentBridgeProtocol.ts",
+    "./mediaQualityPreflight": "./src/mediaQualityPreflight.ts",
+    "./mediaDeliveryVerify": "./src/mediaDeliveryVerify.ts",
+    "./shotAnalysisImport": "./src/shotAnalysisImport.ts",
+    "./captionSegments": "./src/captionSegments.ts",
+    "./exportJobView": "./src/exportJobView.ts",
+    "./timeline/exchangeFormat": "./src/timeline/exchangeFormat.ts",
+    "./renderJobFrames": "./src/renderJobFrames.ts",
+    "./securityAuthorization": "./src/securityAuthorization.ts",
+    "./projectJsonMerge": "./src/projectJsonMerge.ts",
+    "./keyframeTrack": "./src/keyframeTrack.ts",
+    "./effectStack": "./src/effectStack.ts",
+    "./undoJournal": "./src/undoJournal.ts",
+    "./rightsCapability": "./src/rightsCapability.ts",
+    "./videoSettings": "./src/videoSettings.ts",
+    "./shotAttribution": "./src/shotAttribution.ts",
+    "./canvasReadSnapshot": "./src/canvasReadSnapshot.ts",
+    "./ratioOptions": "./src/ratioOptions.ts",
+    "./timeline/propertyMerge": "./src/timeline/propertyMerge.ts",
+    "./timeline/mltExchange": "./src/timeline/mltExchange.ts",
+    "./timeline/fcpxmlEdit": "./src/timeline/fcpxmlEdit.ts",
+    "./timeline/types": "./src/timeline/types.ts"
   },
   "scripts": {
     "typecheck": "vue-tsc --noEmit"
@@ -38,7 +61,8 @@
     "dompurify": "3.4.16",
     "vue-draggable-plus": "^0.6.1",
     "x-sender": "1.4.6",
-    "zod": "^4.6.2"
+    "zod": "^4.6.2",
+    "@easyvideogen/file": "workspace:*"
   },
   "devDependencies": {
     "@easyvideogen/nodes-scaffold": "workspace:*",

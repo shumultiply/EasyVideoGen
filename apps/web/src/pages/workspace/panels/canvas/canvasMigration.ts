@@ -1,4 +1,5 @@
 import type { Edge, Node, ViewportTransform } from "@vue-flow/core";
+import { hasCanvasMarker, normalizeCanvasMarker } from "../../canvasBrand";
 
 export const canvasSchemaVersion = 1;
 
@@ -47,10 +48,11 @@ export function migrate(value: unknown, fromVersion: number): CanvasMigrationRes
 
 export function readCanvas(value: unknown): { data: CanvasData; readOnly: boolean } {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("画布文件格式无效");
-  const source = value as CanvasValue;
+  if (!hasCanvasMarker(value)) throw new Error("画布文件格式无效");
+  const source = normalizeCanvasMarker(value as CanvasValue);
   const fromVersion = source.schemaVersion === undefined ? 0 : source.schemaVersion;
-  const result = migrate(value, fromVersion as number);
-  const migrated = result.value as CanvasValue;
+  const result = migrate(source, fromVersion as number);
+  const migrated = normalizeCanvasMarker(result.value as CanvasValue);
   const data = result.readOnly ? {
     ...migrated,
     nodes: migrated.nodes ?? [],

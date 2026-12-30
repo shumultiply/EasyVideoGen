@@ -1,5 +1,5 @@
 <template>
-  <component v-if="renderer" :is="renderer" :tool="tool" :directory="directory" :toolSessionId="toolSessionId" :active="isAskUser ? active : undefined" @copy="emit('copy', $event)" />
+  <component v-if="renderer" :is="renderer" :tool="tool" :directory="directory" :toolSessionId="toolSessionId" :active="isAskUser ? active : undefined" />
   <el-text v-if="rendererError" type="info">工具界面暂时不可用，可以在下方继续用文字说明。</el-text>
   <chat-reasoning v-model:collapsed="collapsed" class="messageReasoning toolCall" expandIconPlacement="left">
     <template #expandIcon><component :is="collapsed ? IconChevronRight : IconChevronDown" :size="14" aria-hidden="true" /></template>
@@ -27,13 +27,9 @@
           <div class="technicalAttemptHeader">
             <span>{{ attempt.title }}</span>
             <span class="technicalStatus" :data-status="attempt.status">{{ attempt.statusLabel }}</span>
-            <el-button v-if="attempt.result" text size="small" :icon="IconCopy" aria-label="复制原始工具结果" title="复制原始结果" @click="emit('copy', attempt.result)" />
           </div>
           <template v-if="attempt.args">
-            <span class="toolLabel">
-              参数
-              <el-button text size="small" :icon="IconCopy" aria-label="复制原始工具参数" title="复制原始参数" @click="emit('copy', attempt.args)" />
-            </span>
+            <span class="toolLabel">参数</span>
             <pre class="toolData toolPlain" tabindex="0" aria-label="工具参数">{{ attempt.args }}</pre>
           </template>
           <template v-if="attempt.result">
@@ -49,13 +45,13 @@
 <script setup lang="ts">
 import { computed, onErrorCaptured, ref, shallowRef, watch, type Component } from "vue";
 import { getCachedToolComponent, loadToolComponent } from "@easyvideogen/tools-scaffold/client";
-import { IconChevronDown, IconChevronRight, IconCopy, IconTool } from "@tabler/icons-vue";
+import { IconChevronDown, IconChevronRight, IconTool } from "@tabler/icons-vue";
 import chatReasoning from "@tdesign-vue-next/chat/es/chat-reasoning";
 import type { AgentToolCall } from "@easyvideogen/server/agent/types";
 import { mediaQualityWarningPattern, mediaToolNames, toolOutcome, type ToolOutcome } from "./toolOutcome";
+import { describeNodeError, type NodeErrorKind } from "@easyvideogen/node-shared/nodeErrorAdvice";
 
 const { tool, directory, toolSessionId, count, attempts, active } = defineProps<{ tool: AgentToolCall; directory?: string; toolSessionId?: string; count?: number; attempts?: AgentToolCall[]; active?: boolean }>();
-const emit = defineEmits<{ copy: [content: string] }>();
 const renderer = shallowRef<Component>();
 const rendererError = ref("");
 watch(() => [tool.name, tool.question?.callId] as const, async ([name, callId], previous, onCleanup) => {
@@ -88,12 +84,13 @@ onErrorCaptured(error => {
   return false;
 });
 const collapsed = defineModel<boolean>("collapsed", { default: true });
-type ToolPhase = "processing" | "success" | "warning" | "partial" | "failed" | "stopped" | "waiting" | "canceled" | "unknown" | "blocked";
+type ToolPhase = "processing" | "success" | "warning" | "partial" | "pending" | "failed" | "stopped" | "waiting" | "canceled" | "unknown" | "blocked";
 const phaseLabels: Record<ToolPhase, string> = {
   processing: "正在处理",
   success: "已完成",
   warning: "已完成 · 需要注意",
   partial: "部分完成",
+  pending: "仍在生成",
   failed: "需要调整",
   stopped: "已停止",
   waiting: "等待确认",
@@ -114,7 +111,7 @@ const toolNameLabels: Record<string, string> = {
 };
 type AttemptOutcome = ToolOutcome;
 const attemptStatusLabels: Record<AttemptOutcome, string> = {
-  success: "成功", partial: "部分完成", failed: "未完成", running: "进行中", interrupted: "已停止",
+  success: "成功", partial: "部分完成", pending: "仍在生成", failed: "未完成", running: "进行中", interrupted: "已停止",
   waiting: "等待确认", canceled: "已取消", unknown: "状态待核对", blocked: "未开始",
 };
 const warningPattern = /(?:提示|警告|质量提示)[：:]/;
@@ -154,6 +151,7 @@ const phase = computed<ToolPhase>(() => {
     return warning ? "warning" : "success";
   }
   if (latestOutcome.value === "partial") return "partial";
+  if (latestOutcome.value === "pending") return "pending";
   if (latestOutcome.value === "waiting") return "waiting";
   // ACT: 已提交后停止与未提交前取消都归为 canceled；主状态必须按真实停止原因区分，不能只改详情。
   if (latestOutcome.value === "canceled") return mediaInterrupted.value ? "stopped" : "canceled";
@@ -180,6 +178,7 @@ const phaseLabel = computed(() => {
     if (phase.value === "warning") return "已生成，待复核";
     if (phase.value === "success") return "已生成";
     if (phase.value === "partial") return "部分生成，待处理";
+    if (phase.value === "pending") return "仍在生成";
     if (phase.value === "waiting") return "等待确认";
     if (phase.value === "canceled") return "已取消";
     if (phase.value === "unknown") return "状态待核对";
@@ -197,15 +196,52 @@ const correctionCount = computed(() => {
   return outcomes.value.slice(0, -1).filter(outcome => outcome === "failed").length;
 });
 const countLabel = computed(() => (count ?? 0) > 1 && !correctionCount.value && ["success", "warning", "partial"].includes(phase.value) ? ` ×${count}` : "");
+// ACT: 失败卡只给「发生了什么 + 下一步」；原始异常/堆栈只留在技术详情里，归因由共享分类决定。
+const failureDetailByKind: Partial<Record<NodeErrorKind, string>> = {
+  cancelled: "操作已取消。",
+  userStopped: "本轮制作已停止。",
+  autoModeOff: "自动模式已关闭。",
+  authorizationChanged: "本轮自动授权已失效。",
+  referenceIdentityConflict: "参考图身份冲突。",
+  contentVersionQuota: "素材版本名额已满。",
+  productionQuota: "本次制作的提交额度已触发限制。",
+  pendingUserInput: "有新的用户输入尚未处理。",
+  exportBlocked: "本次导出被阻止。",
+  runtimeStateChanged: "运行状态或执行端已变化。",
+  orderStatusUnknown: "任务结果需要核对。",
+  security: "下载地址被安全策略拦截。",
+  storage: "本地存储读写失败。",
+  contentRejected: "内容没有通过安全审核。",
+  providerAuth: "供应商鉴权或额度不足。",
+  providerQuota: "供应商额度不足。",
+  rateLimited: "请求被供应商限流。",
+  modelUnavailable: "所选模型不可用。",
+  fileTooLarge: "文件大小超过上限。",
+  timeout: "等待供应商响应超时。",
+  network: "网络连接异常。",
+  contract: "请求参数或配置不符合约定。",
+  internal: "程序内部出错。",
+  provider: "供应商处理失败。",
+  businessBlocked: "当前操作被业务前置条件阻止。",
+  unknown: "这一步没有完成。",
+};
+const latestFailedText = computed(() => {
+  const failed = [...attemptList.value].reverse().find(attempt => attemptOutcome(attempt) === "failed");
+  return (failed?.result ?? latestResultText.value ?? "").trim();
+});
+const failureAdvice = computed(() => (phase.value === "failed" && !isAskUser.value ? describeNodeError(latestFailedText.value || "工具执行失败") : undefined));
 const failureHint = computed(() => {
   if (isAskUser.value) return { detail: "需要补充。", suggestion: "可以直接在下方继续说明，或让我重新整理一次。" };
-  return { detail: "需要调整。", suggestion: "可以重试，或补充更具体的说明。" };
+  const advice = failureAdvice.value;
+  if (!advice) return { detail: "这一步没有完成。", suggestion: "请查看技术详情后再决定下一步。" };
+  return { detail: failureDetailByKind[advice.kind] ?? "这一步没有完成。", suggestion: advice.hint };
 });
 const detailText = computed(() => {
   if (phase.value === "processing") return "";
   if (isMediaTool.value) {
     if (phase.value === "warning") return `内容已生成，采用前请检查${reviewItems.value.join("、")}。`;
     if (phase.value === "partial") return mediaInterrupted.value ? "部分条目已生成；停止时仍有条目等待完成，供应商侧可能已经受理。" : "部分条目已生成，其他条目还需要处理。";
+    if (phase.value === "pending") return "还有条目仍在生成，结果会显示在任务中心。";
     if (phase.value === "waiting") return "预算确认尚未完成，本次没有提交生成。";
     if (phase.value === "canceled") return mediaInterrupted.value ? "已停止本地等待；供应商侧任务可能仍在执行。" : "已取消，本次没有提交新的生成。";
     if (phase.value === "unknown") return mediaReason.value === "contextIrUnknown"
@@ -213,7 +249,7 @@ const detailText = computed(() => {
       : "供应商可能已经受理任务；请先在任务中心核对产物，避免重复生成。";
     if (phase.value === "blocked") return "预算或方案限制阻止了本次生成，没有提交供应商任务。";
     if (phase.value === "stopped") return "已停止本地等待；供应商侧任务可能仍在执行。";
-    if (phase.value === "failed") return mediaInterrupted.value ? "已停止本地等待；供应商侧可能仍有条目在执行。" : "生成没有完成，可以调整后重试。";
+    if (phase.value === "failed") return mediaInterrupted.value ? "已停止本地等待；供应商侧可能仍有条目在执行。" : failureHint.value.detail;
     return "";
   }
   if (phase.value === "warning") return "已完成，但结果中有需要留意的提示。";
@@ -225,20 +261,21 @@ const detailText = computed(() => {
 const suggestion = computed(() => {
   if (isMediaTool.value) {
     if (phase.value === "warning") return `复核${reviewItems.value.join("、")}后再采用。`;
-    if (phase.value === "partial") return mediaInterrupted.value ? "先核对任务中心，再决定是否重试。" : "可以重试没有生成成功的条目。";
+    if (phase.value === "partial") return mediaInterrupted.value ? "先核对任务中心；需要继续时从输入框说明。" : "可在输入框说明要补做的条目，继续未完成部分。";
+    if (phase.value === "pending") return "可在任务中心查看进度，不要重复提交。";
     if (phase.value === "waiting") return "请在确认框中选择后继续。";
-    if (phase.value === "canceled") return mediaInterrupted.value ? "先核对任务中心，再决定是否重试。" : "";
+    if (phase.value === "canceled") return mediaInterrupted.value ? "先核对任务中心；需要继续时从输入框说明。" : "";
     if (phase.value === "unknown") return mediaReason.value === "contextIrUnknown"
-      ? "先核对供应商后台，不要直接重试。"
-      : "先核对任务中心，不要直接重试。";
-    if (phase.value === "blocked") return "调整预算或方案后再试。";
-    if (phase.value === "stopped") return "先核对任务中心，再决定是否重试。";
-    if (phase.value === "failed") return mediaInterrupted.value ? "先核对任务中心，再决定是否重试。" : "可以调整参数或补充说明后重试。";
+      ? "先核对供应商后台，不要重复提交。"
+      : "先核对任务中心，不要重复提交。";
+    if (phase.value === "blocked") return "预算或方案满足后可从输入框重新发起。";
+    if (phase.value === "stopped") return "先核对任务中心；需要继续时从输入框说明。";
+    if (phase.value === "failed") return mediaInterrupted.value ? "先核对任务中心；需要继续时从输入框说明。" : failureHint.value.suggestion;
     return "";
   }
-  if (phase.value === "partial") return "可以重试没有完成的条目。";
+  if (phase.value === "partial") return "可在输入框说明要补做的条目，继续未完成部分。";
   if (phase.value === "failed") return failureHint.value.suggestion;
-  if (phase.value === "stopped") return "需要时可以重新发起这一步。";
+  if (phase.value === "stopped") return "需要时可从输入框重新发起这一步。";
   return "";
 });
 const formattedAttempts = computed(() => attemptList.value.map((attempt, index) => {
@@ -299,6 +336,7 @@ function formatToolContent(value: unknown) {
     &[data-status="failed"] .toolState { color: var(--el-text-color-secondary); }
     &[data-status="warning"] .toolState { color: var(--el-color-warning-dark-2); }
     &[data-status="partial"] .toolState { color: var(--el-color-warning-dark-2); }
+    &[data-status="pending"] .toolState { color: var(--el-color-warning-dark-2); }
     &[data-status="processing"] .toolState { color: var(--el-color-primary); }
   }
 

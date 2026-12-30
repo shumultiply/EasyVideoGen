@@ -4,14 +4,14 @@
       <div class="componentHeader">
         <div class="componentTitle">
           <h3><icon-movie :size="18" aria-hidden="true" />FFmpeg</h3>
-          <el-tag :type="statusError ? 'danger' : busy || loading ? 'info' : ready ? 'success' : 'warning'" >
+          <el-tag :type="statusError ? 'warning' : busy || loading ? 'info' : ready ? 'success' : 'warning'" >
             {{ statusError ? '检测失败' : busy ? phaseLabels[download.phase] : loading ? '检测中' : ready ? '已就绪' : '待配置' }}
           </el-tag>
         </div>
         <el-button  :icon="IconRefresh" :loading="loading" :disabled="saving || submitting" @click="refreshStatus">重新检测</el-button>
       </div>
       <p class="introduction">Agent和部分节点插件、工具插件、供应商在处理音视频时可能需要 FFmpeg，按需安装即可。</p>
-      <el-alert v-if="statusError" :title="statusError" type="error" :closable="false" showIcon />
+      <el-alert v-if="statusError" :title="statusError" type="warning" :closable="false" showIcon />
       <div class="downloadHeader">
         <span>下载线路</span>
         <el-text v-if="status" type="info" >{{ availableSourceCount }} 条可用线路</el-text>
@@ -53,9 +53,9 @@
           :percentage="busy && !download.total ? 50 : percentage"
           :showText="!busy || !!download.total"
           :indeterminate="busy && !download.total"
-          :status="download.phase === 'error' ? 'exception' : download.phase === 'completed' ? 'success' : undefined" />
+          :status="download.phase === 'error' ? 'warning' : download.phase === 'completed' ? 'success' : undefined" />
       </div>
-      <el-alert v-if="operationError || download.error" :title="operationError || download.error" type="error" :closable="false" showIcon />
+      <el-alert v-if="operationError || download.error" :title="operationError || download.error" type="warning" :closable="false" showIcon />
     </el-card>
 
     <el-collapse class="advancedSettings">
@@ -220,7 +220,7 @@ async function updateConfig(patch: Partial<FfmpegConfig>) {
     });
     return props.visible && !readController.signal.aborted ? await refreshStatus() : false;
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
     return false;
   } finally {
     saving.value = false;

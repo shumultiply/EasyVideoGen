@@ -1,4 +1,5 @@
 import type { BrowserFfmpegFactory, NodeAiModel, NodeAiRequest, NodeAiResult, WorkspaceFiles } from "@easyvideogen/nodes-scaffold/runtime";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import { analysisPath, runFfmpeg } from "./videoAnalysis";
 import type { AnalysisResult, AnalysisScene } from "./videoAnalysis";
 
@@ -186,7 +187,7 @@ ${JSON.stringify(observations)}`;
     if (!focus) overview.focusResponse = "";
   } catch (error) {
     signal.throwIfAborted();
-    overviewError = error instanceof Error && error.message.trim() ? error.message.slice(0, 1000) : "整段归纳未完成，请重试";
+    overviewError = userFacingErrorMessage(error, "整段归纳未完成，请重试").slice(0, 1000);
   }
   signal.throwIfAborted();
   onProgress(96, overviewError ? "保存已完成的逐镜头分析" : "保存整段视频拉片分析");

@@ -7,6 +7,7 @@
       :src="src"
       :poster="poster"
       :controls="fullscreen"
+      controlsList="nodownload"
       playsinline
       preload="auto"
       draggable="false"
@@ -36,7 +37,7 @@
           </div>
         </el-popover>
       </div>
-      <el-dropdown v-if="!readOnly && files" class="captureMenu" trigger="click" placement="top-end" :disabled="!ready || capturing" @visibleChange="captureMenuVisible = $event" @command="captureFrame">
+      <el-dropdown v-if="!readOnly && files" class="captureMenu" trigger="click" placement="top-end" :disabled="!ready || capturing" @visibleChange="captureMenuVisible = $event" @command="captureFrame($event)">
         <el-button class="playerButton" text circle :icon="IconPhotoScan" :loading="capturing" :disabled="!ready || capturing" :aria-expanded="captureMenuVisible" aria-label="截取视频帧" title="截取视频帧" />
         <template #dropdown>
           <el-dropdown-menu>
@@ -57,6 +58,7 @@ import { useNode, useVueFlow } from "@vue-flow/core";
 import { ElButton, ElDropdown, ElDropdownMenu, ElDropdownItem, ElMessage, ElPopover, ElSlider } from "element-plus";
 import { IconPlayerPlay, IconPlayerPause, IconVolume, IconVolumeOff, IconPhotoScan, IconPlayerSkipBack, IconPlayerSkipForward, IconMaximize } from "@tabler/icons-vue";
 import { useNodeFiles } from "@easyvideogen/nodes-scaffold/workspaceFiles";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 
 const { src, label = "节点视频", readOnly = false } = defineProps<{ src: string; label?: string; readOnly?: boolean }>();
 const emit = defineEmits<{ loadedmetadata: [event: Event] }>();
@@ -100,11 +102,11 @@ async function enterFullscreen() {
     await video.value.requestFullscreen();
   } catch {
     fullscreen.value = false;
-    ElMessage.error("无法进入视频全屏");
+    ElMessage.warning("无法进入视频全屏");
   }
 }
 
-defineExpose({ enterFullscreen, ready, capturing, captureFrame });
+defineExpose({ enterFullscreen, ready, capturing, duration, captureFrame });
 
 function formatTime(value: number) {
   const seconds = Math.floor(Number.isFinite(value) ? Math.max(0, value) : 0);
@@ -141,7 +143,7 @@ function readPreview(event: Event) {
 function mediaError() {
   ready.value = false;
   playing.value = false;
-  ElMessage.error("无法预览该视频");
+  ElMessage.warning("无法预览该视频");
 }
 
 function readPress(event: PointerEvent) {
@@ -160,7 +162,7 @@ async function togglePlayback() {
   if (playing.value) video.value.pause();
   else {
     try { await video.value.play(); }
-    catch (error) { if (!(error instanceof DOMException && error.name === "AbortError")) ElMessage.error("视频播放失败"); }
+    catch (error) { if (!(error instanceof DOMException && error.name === "AbortError")) ElMessage.warning("视频播放失败"); }
   }
 }
 
@@ -217,10 +219,19 @@ function loadFrame(source: HTMLVideoElement, time: number, signal: AbortSignal) 
   });
 }
 
-async function captureFrame(command: "current" | "first" | "last") {
+type CaptureContinuation = {
+  shotId: string;
+  fromShotId: string;
+  fromVideoNodeId: string;
+  fromVideoVersion: number;
+  fromVideoUrl: string;
+  atSeconds: number;
+};
+
+async function captureFrame(command: "current" | "first" | "last", onCaptured?: (nodeId: string, signal: AbortSignal) => Promise<void>, continuation?: CaptureContinuation) {
   if (readOnly || !node || !flow || !files || !video.value || !ready.value || capturing.value) return;
   const { addNodes, findNode, getNodes, nodeTypes } = flow;
-  if (!nodeTypes?.value?.["remote-imageNode"]) return void ElMessage.error("请先启用图片节点插件");
+  if (!nodeTypes?.value?.["remote-imageNode"]) return void ElMessage.warning("请先启用图片节点插件");
   capturing.value = true;
   const controller = captureController = new AbortController();
   const id = crypto.randomUUID();
@@ -247,6 +258,9 @@ async function captureFrame(command: "current" | "first" | "last") {
     context.drawImage(source, 0, 0);
     const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error("截图生成失败")), "image/png"));
     controller.signal.throwIfAborted();
+    const sha256 = continuation
+      ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())), byte => byte.toString(16).padStart(2, "0")).join("")
+      : undefined;
     const frameLabel = { current: "当前帧", first: "首帧", last: "尾帧" }[command];
     const name = `${node.data.label || label} · ${frameLabel}`;
     if (findNode(node.id) !== node) throw new Error("画布节点已变化，请重新截帧");
@@ -262,16 +276,37 @@ async function captureFrame(command: "current" | "first" | "last") {
       const position = other.computedPosition;
       if (position.x < x + width && position.x + other.dimensions.width > x && position.y < y + 300 && position.y + other.dimensions.height > y) y = position.y + other.dimensions.height + 24;
     }
-    addNodes({ id, type: "remote-imageNode", position: { x, y }, data: { label: name, outputs: { image: { dataType: "IMAGE", value: { url: path, mimeType: "image/png" } } } } });
+    const provenance = continuation && sha256 ? {
+      shotId: continuation.shotId,
+      inputs: [{ nodeId: continuation.fromVideoNodeId, version: continuation.fromVideoVersion, url: continuation.fromVideoUrl, kind: "media" as const }],
+      continuation: {
+        fromShotId: continuation.fromShotId,
+        fromVideoNodeId: continuation.fromVideoNodeId,
+        fromVideoVersion: continuation.fromVideoVersion,
+        atSeconds: continuation.atSeconds,
+        sha256,
+      },
+    } : undefined;
+    addNodes({ id, type: "remote-imageNode", position: { x, y }, data: {
+      label: name,
+      outputs: { image: { dataType: "IMAGE", value: { url: path, mimeType: "image/png" } } },
+      ...(provenance ? {
+        provenance,
+        versions: [{ version: 1, state: "active", media: { url: path, mimeType: "image/png" }, createdAt: new Date().toISOString(), source: "agent", provenance }],
+      } : {}),
+    } });
+    if (onCaptured) await onCaptured(id, controller.signal);
     committed = true;
-    ElMessage.success("已截取为图片节点");
+    if (!onCaptured) ElMessage.success("已截取为图片节点");
+    return id;
   } catch (error) {
-    if (!controller.signal.aborted) ElMessage.error(error instanceof Error ? error.message : "截帧失败");
+    if (!controller.signal.aborted) ElMessage.warning(userFacingErrorMessage(error, "截帧失败"));
   } finally {
     if (frameVideo) { frameVideo.removeAttribute("src"); frameVideo.load(); }
     if (uploadStarted && !committed) {
+      flow.removeNodes([id]);
       await workspace!.remove(`assets/${id}`, true).catch(error => {
-        if (error?.response?.data?.data?.code !== "ENOENT") ElMessage.error("截帧中断，临时图片清理失败");
+        if (error?.response?.data?.data?.code !== "ENOENT") ElMessage.warning("截帧中断，临时图片清理失败");
       });
     }
     capturing.value = false;

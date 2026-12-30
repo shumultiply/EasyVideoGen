@@ -409,5 +409,10 @@ export default function createWindowsUpdater(resourcesDirectory: string, lifecyc
     }
   }
 
-  return { getLocalInfo, updateInfo: () => ({ ...state, installError, updateProgress }), checkForUpdate, downloadUpdate, applyUpdate };
+  // ACT: 更新签名公钥为空时，安装包没有可信的 .sig 可验，应用内更新必须显式 disabled，
+  // 由服务端 snapshot 的 canUpdate=false 与界面提示告知用户改用完整安装包，不能静默显示“可更新”。
+  const updateCapability = () => updateSigningPublicKey
+    ? { supported: true }
+    : { supported: false, reason: t`当前 Windows 版本未配置更新签名公钥，应用内自动更新不可用；请下载完整安装包升级。` };
+  return { getLocalInfo, updateInfo: () => ({ ...state, installError, updateProgress }), checkForUpdate, downloadUpdate, applyUpdate, updateCapability };
 }

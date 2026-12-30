@@ -10,7 +10,7 @@ For every `segment N end state → segment N+1 initial state`, internally mark o
 2. **Local state relationship**: The scene or time has changed, but the source story explicitly requires certain persistent states to continue, such as the same carried prop, damaged clothing, injuries, moisture, stains, remaining product quantity, and so on. In this case, inherit only those persistent states. **Do not forcibly inherit character positions, camera positions, or frame left/right from the previous scene.**
 3. **No continuity relationship / re-anchor**: The scene, time, or narrative unit has changed, and the next segment does not depend on the previous segment's character positions or prop end states. In this case, check only whether this segment's own initial state, actions, and end state are reasonable. Character positions, camera positions, and lighting are re-established for this segment.
 
-The basis for determination comes only from the user's latest explicit instructions, the source script, and confirmed states. **Do not create relationships on your own just to “make it connect.”** If the source story directly provides a new established state for the next segment without a transition process, follow A0.1.4 and treat that state as a new initial state. Entry through HARD CUT / a new time block is allowed, without adding movement or prior handoff history.
+The basis for determination comes only from the user's latest explicit instructions, the source script, and confirmed states. **Do not create relationships on your own just to “make it connect.”** If the source story directly provides a new established state for the next segment without a transition process, treat that state as a new initial state. Entry through HARD CUT / a new time block is allowed, without adding movement or prior handoff history.
 
 ### A8.2 Character Position Relationship Validation (Mandatory for Continuously Related Segments)
 
@@ -60,7 +60,7 @@ When continuity problems are found, only the following are allowed:
 - Adjust shot coverage, shot size, or cut points so existing actions can be presented more completely;
 - When necessary, re-storyboard/re-segment at **existing `E##` boundaries**.
 
-**It is prohibited to add bridging actions not written by the user, such as “puts the pen down / picks it up again / walks to the other side / takes another item,” in order to fix continuity.** If the conflict originates in the source story itself, mark it as a “source text conflict” according to A0.1.6. Do not independently rewrite it into another story.
+**It is prohibited to add bridging actions not written by the user, such as “puts the pen down / picks it up again / walks to the other side / takes another item,” in order to fix continuity.** If the conflict originates in the source story itself, mark it only as a “source text conflict.” Do not independently rewrite it into another story.
 
 **Do not write “same as above” or “continues the previous segment's blocking.” The next segment that needs inheritance must rewrite the inherited result as an absolute initial state. Segments without a continuity relationship should check only themselves.**
 

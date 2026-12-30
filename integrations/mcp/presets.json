@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-12",
+  "servers": [
+    {
+      "name": "fcpMcpServer",
+      "transport": "stdio",
+      "command": "{{repoRoot}}/.venv/bin/python",
+      "args": [
+        "{{repoRoot}}/integrations/vendor/fcp-mcp-server/server.py"
+      ],
+      "cwd": "{{repoRoot}}",
+      "env": {
+        "FCP_PROJECTS_DIRS": "{{workspace}}"
+      },
+      "enabled": false,
+      "license": "MIT",
+      "upstream": "https://github.com/DareDev256/fcp-mcp-server",
+      "vendored": "integrations/vendor/fcp-mcp-server",
+      "requires": [
+        "python3 -m venv .venv",
+        ". .venv/bin/activate",
+        "pip install -e integrations/vendor/fcp-mcp-server",
+        "需要 Python 3.10+；FCPXML 文件读写依赖 lxml/defusedxml（pyproject 已声明）"
+      ],
+      "note": "FCPXML 读取/编辑/生成、QC、撤销 journal；FCP_PROJECTS_DIRS 限制在应用工作区。"
+    },
+    {
+      "name": "ffmpegSkill",
+      "transport": "stdio",
+      "command": "python3",
+      "args": [
+        "{{repoRoot}}/integrations/vendor/ffmpeg-skill/mcp/server.py"
+      ],
+      "cwd": "{{repoRoot}}",
+      "enabled": false,
+      "license": "MIT",
+      "upstream": "https://github.com/kajisho5/ffmpeg-skill",
+      "vendored": "integrations/vendor/ffmpeg-skill",
+      "requires": [
+        "python3 (标准库即可；需系统 ffmpeg/ffprobe)",
+        "可选 FFMPEG_SKILL_MCP_FULL=1 暴露全部工具"
+      ],
+      "note": "41 个 FFmpeg 工具 + 契约派生 MCP；先用核心 12 个，避免上下文膨胀。"
+    },
+    {
+      "name": "vibeVideoAgent",
+      "transport": "stdio",
+      "command": "{{repoRoot}}/.venv/bin/vibevideo",
+      "args": [
+        "serve",
+        "--workspace",
+        "{{workspace}}"
+      ],
+      "cwd": "{{workspace}}",
+      "enabled": false,
+      "license": "MIT",
+      "upstream": "https://github.com/Kling-Keye/VibeVideoAgent",
+      "vendored": "integrations/vendor/vibeVideoAgent",
+      "requires": [
+        "python3 -m venv .venv",
+        ". .venv/bin/activate",
+        "pip install -e integrations/vendor/vibeVideoAgent",
+        "在 MCP 设置页填写 GEMINI_API_KEY（不要写进 presets.json）"
+      ],
+      "note": "需求账本/离线 probe/DeliverySpec；需要 Gemini Key 的工具才会上传帧/音频，默认关闭。"
+    },
+    {
+      "name": "kinocut",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "kinocut==2.3.0",
+        "kino",
+        "--mcp"
+      ],
+      "enabled": false,
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/KyaniteLabs/kinocut",
+      "vendored": null,
+      "requires": [
+        "uv/uvx",
+        "ffmpeg"
+      ],
+      "note": "外部质检/剪辑 MCP；默认关闭，按需启用，避免与内置工具面重复。"
+    },
+    {
+      "name": "ffmpegMcpStudio",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "ffmpeg-mcp-studio"
+      ],
+      "enabled": false,
+      "license": "MIT",
+      "upstream": "https://pypi.org/project/ffmpeg-mcp-studio/",
+      "vendored": null,
+      "requires": [
+        "uv/uvx",
+        "ffmpeg"
+      ],
+      "note": "29 工具的 FFmpeg MCP；与内置 ffmpeg 插件功能重叠，作为对照/备用。"
+    },
+    {
+      "name": "cutbolt",
+      "transport": "stdio",
+      "command": "cutbolt",
+      "args": [
+        "--workspace",
+        "{{workspace}}",
+        "mcp"
+      ],
+      "enabled": false,
+      "license": "MIT",
+      "upstream": "https://github.com/skulitom/Cutbolt",
+      "vendored": null,
+      "requires": [
+        "安装 Cutbolt CLI/二进制"
+      ],
+      "note": "Rust 本地引擎；需要先安装 Cutbolt CLI。"
+    }
+  ]
+}

@@ -2,7 +2,7 @@
   <el-dialog :modelValue="true" class="materialMappingDialog" :title="translate('素材对应')" width="min(820px, 94vw)" appendToBody destroyOnClose @close="emit('close')">
     <div class="mappingIntro">
       <p>按剧本元素确认图片。分镜里已写入的引用作为主 Agent 推荐；没有可靠推荐的项目保持未绑定，不按上传顺序、文件名或数组下标猜图。</p>
-      <el-alert v-if="storyboardErrors.length" class="autoAdoptedNotice" type="error" :closable="false" showIcon title="分镜结构化数据无法读取" :description="storyboardErrors.join('；')" />
+      <el-alert v-if="storyboardErrors.length" class="autoAdoptedNotice" type="warning" :closable="false" showIcon title="分镜结构化数据无法读取" :description="storyboardErrors.join('；')" />
       <el-alert v-if="chatImageError" class="autoAdoptedNotice" type="warning" :closable="false" showIcon title="聊天附件读取失败" :description="chatImageError" />
       <el-alert v-if="missingAllReferences" class="autoAdoptedNotice" type="warning" :closable="false" showIcon title="分镜尚未写入素材引用" description="当前分镜没有任何 sceneRef、characterRefs 或 propRefs。无人值守模式下推荐/绑定尚未完成，不能据此宣称无人值守完成；请先用“生成推荐”写入真实引用，或人工按分镜绑定素材。" />
       <el-alert v-if="agentUnattended && rows.length && !unboundCount" class="autoAdoptedNotice" type="success" :closable="false" showIcon title="已自动采用推荐" description="无人值守模式：主 Agent 已把推荐图片写入分镜引用，生成会直接使用这些绑定；本面板只用于复核和人工调整。" />
@@ -19,7 +19,7 @@
       <h3 class="groupTitle">{{ group.label }}<span class="groupCount">{{ group.rows.length }}</span></h3>
       <div v-for="row in group.rows" :key="row.key" class="mappingRow">
         <div class="mappingName">
-          <span class="elementName">{{ row.name }}</span>
+          <span class="elementName" :title="row.name">{{ row.name }}</span>
           <el-tag v-if="!row.current" size="small" type="warning">{{ translate("未绑定") }}</el-tag>
           <el-tag v-else size="small" type="success">{{ translate("已绑定") }}</el-tag>
         </div>
@@ -27,17 +27,24 @@
           <img v-if="selectedUrl(row)" :src="selectedUrl(row)" :alt="`${row.name} 当前图片`" @error="hideBrokenImage" />
           <icon-photo v-else :size="18" aria-hidden="true" />
         </div>
-        <el-select v-model="selected[row.key]" class="mappingSelect" popperClass="materialMappingSelectPopper" placeholder="选择图片" filterable :disabled="!imageCandidates.length">
+        <el-select
+          v-model="selected[row.key]"
+          class="mappingSelect"
+          popperClass="materialMappingSelectPopper"
+          placeholder="选择图片"
+          filterable
+          :disabled="!imageCandidates.length"
+          :title="candidateOf(selected[row.key])?.label ?? ''">
           <el-option v-for="candidate in imageCandidates" :key="candidate.key" :label="candidate.label" :value="candidate.key">
             <div class="optionRow">
               <img v-if="previewOf(candidate.path)" class="optionThumb" :src="previewOf(candidate.path)" alt="" />
               <icon-photo v-else :size="14" aria-hidden="true" />
-              <span class="optionLabel">{{ candidate.label }}</span>
+              <span class="optionLabel" :title="candidate.label">{{ candidate.label }}</span>
               <span v-if="candidate.source === 'chat'" class="optionSource">聊天附件</span>
             </div>
           </el-option>
         </el-select>
-        <span class="mappingBinding">{{ row.current ? t`当前：${row.currentLabel}` : translate("当前：未绑定") }}</span>
+        <span class="mappingBinding" :title="row.current ? row.currentLabel : translate('当前：未绑定')">{{ row.current ? t`当前：${row.currentLabel}` : translate("当前：未绑定") }}</span>
       </div>
     </section>
     <template #footer>
@@ -311,7 +318,7 @@ async function confirmMapping() {
     ElMessage.success("素材对应已更新");
     emit("close");
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "素材对应更新失败");
+    ElMessage.warning(error instanceof Error ? error.message : "素材对应更新失败");
   } finally {
     applying.value = false;
   }
@@ -324,7 +331,7 @@ async function requestRecommendation() {
     ElMessage.success("已请求主 Agent 生成素材推荐；完成后重新打开本面板查看绑定结果");
     emit("close");
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "生成推荐失败");
+    ElMessage.warning(error instanceof Error ? error.message : "生成推荐失败");
   } finally {
     requesting.value = false;
   }
@@ -450,6 +457,7 @@ onBeforeUnmount(() => {
   .mappingRow {
     display: grid;
     grid-template-columns: minmax(120px, 1fr) 40px minmax(190px, 1.4fr) auto;
+    min-width: 0;
     align-items: center;
     gap: 10px;
     padding: 6px 0;
@@ -490,6 +498,10 @@ onBeforeUnmount(() => {
   .mappingSelect { width: 100%; }
 
   .mappingBinding {
+    min-width: 0;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--el-text-color-secondary);
     font-size: 11px;
     white-space: nowrap;
@@ -510,6 +522,43 @@ onBeforeUnmount(() => {
   .mappingActions {
     display: flex;
     gap: 8px;
+  }
+
+  @media (max-width: 640px) {
+    .mappingRow {
+      grid-template-columns: 38px minmax(0, 1fr);
+      align-items: start;
+    }
+
+    .mappingName,
+    .mappingBinding {
+      grid-column: 1 / -1;
+      max-width: 100%;
+    }
+
+    .mappingSelect {
+      min-width: 0;
+    }
+
+    .mappingFooter {
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .mappingCount {
+      flex: 1 1 100%;
+      min-width: 0;
+    }
+
+    .mappingActions {
+      flex-wrap: wrap;
+      width: 100%;
+
+      .el-button {
+        flex: 1 1 auto;
+        margin: 0;
+      }
+    }
   }
 }
 

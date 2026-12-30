@@ -205,7 +205,7 @@ export default function useVoiceInput(options: {
       else instance.focus("last");
       await instance.setText(text);
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : "语音文字回填失败，未能将识别结果填入输入框。");
+      ElMessage.warning(error instanceof Error ? error.message : "语音文字回填失败，未能将识别结果填入输入框。");
     } finally {
       if (voiceAsr === asr) {
         voiceAsr = undefined;

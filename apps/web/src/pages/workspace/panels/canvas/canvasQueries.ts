@@ -1,4 +1,7 @@
 import { canvasSchemas, type CanvasToolCall } from "@easyvideogen/tool-canvas/runtime";
+import { assertNodeReadTool, isCanvasReadOperation } from "@easyvideogen/node-shared/agentBridgeProtocol";
+import { waitForNodeTools } from "./nodeToolReadiness";
+import { buildNodeToolContext } from "./nodeToolContext";
 import type { NodeToolsContext } from "@easyvideogen/tools-scaffold/runtime";
 
 type CanvasNode = { id: string; type?: string; label?: unknown; position: { x: number; y: number }; selected?: boolean; data: Record<string, unknown> };
@@ -9,11 +12,11 @@ const encoder = new TextEncoder();
 const responseBytes = 64 * 1024;
 const pageBytes = 52 * 1024;
 const scanLimit = 2000;
-const readNames = new Set(["getCanvas", "findCanvasNodes", "getCanvasNodes", "getCanvasEdges", "getNodeTools"]);
+// ACT: 画布读取清单只在共享协议里登记一次；这里复用同一实现，避免 Web/Server 两份清单漂移。
+export const isCanvasRead = isCanvasReadOperation;
 
-export function isCanvasRead(name: string) {
-  return readNames.has(name);
-}
+/** 只读节点投影只开放给内置导演台节点；同名第三方节点不能用读权限读取自己的状态。 */
+const directorReadNodeTypes = new Set(["director3dNode", "remote-director3dNode"]);
 
 function jsonSize(value: unknown, limit = responseBytes) {
   let remaining = limit;
@@ -84,7 +87,8 @@ function projectValue(value: unknown, options: ValueOptions, path: string[] = []
     if (value === null || typeof value === "number" || typeof value === "boolean") { remaining -= 32; return value; }
     if (typeof value !== "object") return null;
     if (path.length >= 64) return omit(path, "pathDepthLimit");
-    if (depth >= 6) return omit(path, "depth");
+    // ACT: data.versions[].params.imagePlan.subject[].attributes 需要 8 层；深度 6 会把 attributes 截成 null，令合法首帧被误判为合同损坏。
+    if (depth >= 10) return omit(path, "depth");
     if (ancestors.has(value)) return omit(path, "circular");
     ancestors.add(value);
     const offset = depth === 0 ? options.valueOffset : 0;
@@ -160,6 +164,23 @@ export function createCanvasQueries(source: {
 
   return async function read(request: CanvasToolCall, canvasId: string, signal: AbortSignal) {
     if (!isCanvasRead(request.name)) throw new Error("未知画布查询");
+    if (request.name === "readNodeTool") {
+      const args = canvasSchemas.readNodeTool.parse(request.args);
+      const node = findNode(args.nodeId);
+      if (!directorReadNodeTypes.has(String(node.type ?? ""))) {
+        throw new Error("只读节点投影只对内置导演台实例开放；同名第三方节点不接受读取");
+      }
+      assertNodeReadTool(args.name.slice("node:".length));
+      signal.throwIfAborted();
+      // ACT: 只读投影不触发画布落盘；会话、目标、版本与代次从宿主请求完整透传，节点参数不能覆写。
+      return source.nodeTools().call({ nodeId: args.nodeId, name: args.name, args: args.args }, signal, {
+        ...buildNodeToolContext({
+          ...(request as Parameters<typeof buildNodeToolContext>[0]),
+          ...(request.canvasPath ? {} : { canvasPath: canvasId }),
+        }),
+        readOnly: true,
+      });
+    }
     const name = request.name as "getCanvas" | "findCanvasNodes" | "getCanvasNodes" | "getCanvasEdges" | "getNodeTools";
     const args = canvasSchemas[name].parse(request.args);
     if (args.canvasId !== undefined && args.canvasId !== canvasId) throw new Error("目标画布已切换，请重新查询画布");
@@ -300,20 +321,25 @@ export function createCanvasQueries(source: {
       case "getNodeTools": {
         const args = canvasSchemas.getNodeTools.parse(request.args);
         args.nodeIds.forEach(findNode);
+        // ACT: 发现与调用共用 5 秒上限；按 nodeId 分别判定就绪，指定 names 时确认全部所需动作已注册。
+        const nodeTools = source.nodeTools();
+        const readiness = await waitForNodeTools({
+          nodeIds: args.nodeIds,
+          names: args.names,
+          list: (nodeIds, names) => nodeTools.list(nodeIds, names),
+          // ACT: 有注册通知就按事件唤醒，慢挂载节点不用等满轮询间隔。
+          ...(nodeTools.subscribe ? { subscribe: nodeTools.subscribe.bind(nodeTools) } : {}),
+          signal,
+          timeoutMs: 5000,
+        });
+        const tools = readiness.tools;
         let index = 0;
-        let tools = [...source.nodeTools().list(args.nodeIds, args.names)];
-        // ACT: 刚新增的节点可能还没完成注册；空结果再等一拍，避免 Agent 把"尚未挂载"当成函数不存在。
-        if (!tools.length) {
-          await new Promise(resolve => setTimeout(resolve, 150));
-          signal.throwIfAborted();
-          tools = [...source.nodeTools().list(args.nodeIds, args.names)];
-        }
         for (const tool of tools) {
           if (index++ < offset) continue;
-          if (items.length >= args.limit || !append(tool)) return finish("nodeTools", true);
+          if (items.length >= args.limit || !append(tool)) return finish("nodeTools", true, { nodeStates: readiness.states, notReady: readiness.notReady, timedOut: readiness.timedOut });
           offset++;
         }
-        return finish("nodeTools", false);
+        return finish("nodeTools", false, { nodeStates: readiness.states, notReady: readiness.notReady, timedOut: readiness.timedOut });
       }
     }
   };

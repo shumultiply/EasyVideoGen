@@ -25,4 +25,11 @@ await rm(skillsOutput, { recursive: true, force: true });
 await cp(resolve(projectDir, "packages/skills"), skillsOutput, { recursive: true });
 const providersOutput = resolve(projectDir, "build/providers");
 await rm(providersOutput, { recursive: true, force: true });
-await cp(resolve(projectDir, "packages/providers/src"), providersOutput, { recursive: true });
+// ACT: 测试文件不随 provider 源码进入构建产物。
+await cp(resolve(projectDir, "packages/providers/src"), providersOutput, {
+  recursive: true,
+  filter: source => !/[\\/][^\\/]+\.(?:test|spec)\.[^\\/]+$/.test(source),
+});
+const sandboxOutput = resolve(projectDir, "build/sandbox");
+await rm(sandboxOutput, { recursive: true, force: true });
+await cp(resolve(projectDir, "packages/tools/sandbox"), sandboxOutput, { recursive: true });

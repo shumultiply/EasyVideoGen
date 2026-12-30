@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [develop, "feat/**", "fix/**"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: 安装依赖
+        run: bun install --frozen-lockfile
+      - name: 生成路由并检查无漂移
+        run: |
+          bun run --cwd apps/server routes
+          if [[ -n "$(git status --porcelain apps/server/src/router.ts)" ]]; then
+            echo "::error::router.ts 与 routes/ 不一致，请本地执行 bun run --cwd apps/server routes 后提交"
+            git diff -- apps/server/src/router.ts
+            exit 1
+          fi
+      - name: 准备 Electrobun SDK
+        # ACT: 根目录 typecheck 包含桌面端；桌面类型检查读取 gitignore 的 .hutch SDK，干净环境必须先 prepare。
+        run: bun apps/desktop/node_modules/electrobun/bin/electrobun.cjs prepare
+      - name: Typecheck
+        run: bun run typecheck
+      - name: 构建工具插件
+        run: bun run build:tools
+      - name: Web / Server 构建
+        run: |
+          bun run --filter '@easyvideogen/web' build
+          bun run --filter '@easyvideogen/server' build
+      - name: 空白与冲突标记检查
+        run: git diff --check

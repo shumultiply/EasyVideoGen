@@ -125,7 +125,7 @@ watch([pcmData, sampleRate, channels, format], ([data, rate, count, sampleFormat
     audio { width: min(100%, 640px); flex-shrink: 0; }
     .audioLabel { max-width: 100%; margin: 0; overflow-wrap: anywhere; color: var(--el-text-color-primary); }
     .mediaStatus { color: var(--el-text-color-secondary); font-size: 14px; }
-    .mediaError { max-width: 640px; overflow-wrap: anywhere; color: var(--el-color-danger); font-size: 14px; }
+    .mediaError { max-width: 640px; overflow-wrap: anywhere; color: var(--el-color-warning); font-size: 14px; }
   }
 }
 </style>

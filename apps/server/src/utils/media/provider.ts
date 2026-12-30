@@ -35,6 +35,9 @@ function invalid(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
 }
 
+// ACT: 只认常见 HTML 标签，避免误伤 <Subject 1>、<Picture 1> 这类供应商提示词占位符。
+const htmlTagPattern = /<\/?(?:a|b|blockquote|br|button|code|div|em|footer|form|h[1-6]|header|hr|iframe|img|input|label|li|link|main|meta|nav|ol|p|pre|script|section|small|span|strong|style|table|tbody|td|th|thead|title|tr|u|ul)\b[^>]*>|<!--/i;
+
 function mediaErrorMessage(value: unknown, config: Record<string, unknown>, depth = 0): string {
   if (depth > 6 || value == null) return "";
   let message = "";
@@ -49,7 +52,9 @@ function mediaErrorMessage(value: unknown, config: Record<string, unknown>, dept
   } else if (typeof value === "object") {
     const data = value as Record<string, unknown>;
     const messages: string[] = [];
-    for (const key of ["failReason", "fail_reason", "error", "errors", "detail", "details", "error_description", "data", "task", "message", "msg", "status_msg"]) {
+    // ACT: 供应商错误码（如 model_unavailable / ModelNotOpen / InvalidParameter）常只在 code 字段，
+    // 一并保留在原始错误文本里，失败分类才能区分模型不可用、参数契约与文件过大。
+    for (const key of ["failReason", "fail_reason", "error", "errors", "detail", "details", "error_description", "code", "error_code", "errorCode", "data", "task", "message", "msg", "status_msg"]) {
       if ((key === "data" || key === "task") && typeof data[key] !== "object") continue;
       const detail = mediaErrorMessage(data[key], config, depth + 1);
       if (detail) messages.push(...detail.split("\n"));
@@ -57,7 +62,12 @@ function mediaErrorMessage(value: unknown, config: Record<string, unknown>, dept
     message = [...new Set(messages)].join("\n");
     if (!message && typeof data.data === "string") message = mediaErrorMessage(data.data, config, depth + 1);
   }
-  if (!message || /^\s*<(?:!doctype|html|head|body)\b/i.test(message)) return "";
+  if (!message) return "";
+  // ACT: 原始 HTML 错误页只保留页面前的可读摘要；零散 HTML 标签剥离，不把页面正文展示给用户。
+  const html = /<\s*(?:!doctype|html|head|body)\b/i.exec(message);
+  if (html) message = message.slice(0, html.index).trim();
+  if (htmlTagPattern.test(message)) message = message.replace(new RegExp(htmlTagPattern.source, "gi"), " ").replace(/<!--[\s\S]*?(?:-->|$)/g, " ").replace(/\s+/g, " ").trim();
+  if (!message) return "";
   for (const [key, secret] of Object.entries(config)) {
     if (!/api.?key|secret|token|password|authorization|cookie/i.test(key) || typeof secret !== "string" || !secret.trim()) continue;
     const token = secret.trim().replace(/^Bearer\s*/i, "");
@@ -117,6 +127,57 @@ async function responseErrorMessage(response: Response, config: Record<string, u
     return mediaErrorMessage(text + decoder.decode(), config);
   } catch { return ""; }
   finally { clearTimeout(timer); void reader.cancel().catch(() => {}); }
+}
+
+type ProviderRequestEvidence = {
+  requests: number;
+  requestBodyBytes: (number | null)[];
+  responses: { status: number; bodyBytes?: number }[];
+};
+
+// ACT: 只读统计真实发出的请求体字节；拿不到（如表单/流）记 null，不读取原始正文。
+async function requestBodyBytesOf(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<number | null> {
+  const body = init?.body;
+  if (body !== undefined && body !== null) {
+    if (typeof body === "string") return new TextEncoder().encode(body).byteLength;
+    if (typeof Blob !== "undefined" && body instanceof Blob) return body.size;
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return new TextEncoder().encode(body.toString()).byteLength;
+    return null;
+  }
+  if (typeof Request !== "undefined" && input instanceof Request) {
+    try { return (await input.clone().arrayBuffer()).byteLength; }
+    catch { return null; }
+  }
+  return null;
+}
+
+type StructuredFailure = { status?: number; statusCode?: number; stage?: string; retryAfterMs?: number; retryAfter?: number };
+
+function finiteNumber(value: unknown): number | undefined {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(numeric) ? numeric : undefined;
+}
+
+function structuredFailureOf(error: unknown): StructuredFailure {
+  const record = (error && typeof error === "object" ? error : {}) as Record<string, unknown>;
+  const cause = (record.cause && typeof record.cause === "object" ? record.cause : {}) as Record<string, unknown>;
+  const status = [record.status, record.statusCode, record.httpStatus, cause.status, cause.statusCode, cause.httpStatus]
+    .map(finiteNumber).find(value => value !== undefined && value >= 400 && value <= 599);
+  const statusCode = [record.statusCode, cause.statusCode, record.status, cause.status]
+    .map(finiteNumber).find(value => value !== undefined && value >= 400 && value <= 599);
+  const stage = typeof record.stage === "string" && record.stage.trim() ? record.stage.trim()
+    : typeof cause.stage === "string" && cause.stage.trim() ? cause.stage.trim() : undefined;
+  const retryAfterMs = [record.retryAfterMs, cause.retryAfterMs].map(finiteNumber).find(value => value !== undefined && value >= 0);
+  const retryAfter = [record.retryAfter, cause.retryAfter].map(finiteNumber).find(value => value !== undefined && value >= 0);
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(stage !== undefined ? { stage } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(retryAfter !== undefined ? { retryAfter } : {}),
+  };
 }
 
 function unwrap(expression: Expression): Expression {
@@ -508,6 +569,9 @@ export async function loadMediaProviderSource(source: string, config: Record<str
       },
     } satisfies ProviderTools,
   };
+  // ACT: 记录真正发往供应商的 HTTP 请求数；任务层据此区分“本地参数校验失败（未受理）”与“可能已受理”。
+  let submissionRequests = 0;
+  let latestRequestEvidence: ProviderRequestEvidence = { requests: 0, requestBodyBytes: [], responses: [] };
   for (const [name, generate] of [
     ["generateImage", definition.generateImage],
     ["generateVideo", definition.generateVideo],
@@ -519,12 +583,20 @@ export async function loadMediaProviderSource(source: string, config: Record<str
       let pendingRequests = 0;
       let overlappingRequests = false;
       let requestCount = 0;
+      // ACT: 只读记录本轮真实请求证据（创建次数、请求体字节、响应状态），不保存原始正文或密钥，不影响返回值与抛错。
+      const evidence: ProviderRequestEvidence = { requests: 0, requestBodyBytes: [], responses: [] };
+      latestRequestEvidence = evidence;
       const tool = { ...provider.tool, fetch: Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        submissionRequests++;
         if (++pendingRequests > 1) overlappingRequests = true;
         const requestId = ++requestCount;
         failure = undefined;
+        const bodyBytes = await requestBodyBytesOf(input, init);
+        evidence.requests += 1;
+        evidence.requestBodyBytes.push(bodyBytes);
         try {
           const response = await provider.tool.fetch(input, init);
+          evidence.responses.push({ status: response.status });
           if (!response.ok) failure = { status: response.status, message: await responseErrorMessage(response, provider.config) };
           else {
             const readJson = response.json;
@@ -557,8 +629,14 @@ export async function loadMediaProviderSource(source: string, config: Record<str
       catch (error) {
         const info = error as { name?: unknown; message?: unknown } | null;
         if (signal?.aborted || info?.name === "AbortError") throw error;
+        const structured = structuredFailureOf(error);
+        const originalMessage = typeof error === "string" ? error : typeof info?.message === "string" ? info.message : "";
         let message = mediaErrorMessage(error, provider.config);
-        if (!message) throw error;
+        if (!message) {
+          // ACT: 原始 HTML 错误页不展示；无可用文案时保留 HTTP 状态兜底，无状态且非 HTML 仍按原错误上抛。
+          if (!/<\s*(?:!doctype|html|head|body)\b/i.test(originalMessage) && structured.status === undefined) throw error;
+          message = structured.status !== undefined ? "HTTP " + structured.status : "供应商返回错误：响应内容不是可读文本";
+        }
         // ACT: 只补充串行请求中匹配的错误；并发时无法精确关联响应，由适配器使用 errorMessage 提取。
         const matchesFailure = failure?.status !== undefined
           ? new RegExp(`\\b(?:HTTP|status(?: code)?)\\s*[:：]?\\s*${failure.status}[)）.。\\s]*$`, "i").test(message)
@@ -566,8 +644,32 @@ export async function loadMediaProviderSource(source: string, config: Record<str
         if (!overlappingRequests && failure?.message && matchesFailure) {
           message = [...new Set([...message.split("\n"), ...failure.message.split("\n")])].join("\n").slice(0, 4000);
         }
-        if (message === (typeof error === "string" ? error : info?.message)) throw error;
-        throw Object.assign(new Error(message), typeof error === "object" ? error : undefined, { message, cause: error });
+        // ACT: 原样传递供应商给出的结构化 status/statusCode/stage/Retry-After；只有缺失时才从文案兜底猜状态。
+        const textStatus = /(?:^|[^A-Za-z0-9])HTTP\s*[:：]?\s*(\d{3})/i.exec(message)?.[1];
+        const numericTextStatus = Number(textStatus);
+        const resolvedStatus = structured.status
+          ?? (Number.isFinite(numericTextStatus) && numericTextStatus >= 400 && numericTextStatus <= 599 ? numericTextStatus : undefined);
+        const patch: Record<string, unknown> = {};
+        if (resolvedStatus !== undefined) {
+          patch.status = resolvedStatus;
+          patch.statusCode = structured.statusCode ?? resolvedStatus;
+        }
+        if (structured.stage !== undefined) patch.stage = structured.stage;
+        if (structured.retryAfterMs !== undefined) patch.retryAfterMs = structured.retryAfterMs;
+        if (structured.retryAfter !== undefined) patch.retryAfter = structured.retryAfter;
+        if (message === originalMessage) {
+          // ACT: 适配器自带的错误已含完整报文；仍补齐缺失的结构化字段，任务层才能按创建阶段 4xx 明确拒绝处理。
+          if (error && typeof error === "object" && Object.keys(patch).length) {
+            const missing: Record<string, unknown> = {};
+            for (const [key, value] of Object.entries(patch)) if ((error as Record<string, unknown>)[key] === undefined) missing[key] = value;
+            if (Object.keys(missing).length) Object.assign(error, missing);
+          }
+          throw error;
+        }
+        throw Object.assign(new Error(message), typeof error === "object" ? error : undefined, {
+          message, cause: error,
+          ...patch,
+        });
       }
     } });
   }
@@ -584,5 +686,75 @@ export async function loadMediaProviderSource(source: string, config: Record<str
       run: (request: VideoRequest) => enhancer.run.call(provider, request),
     } });
   }
+  // ACT: 供任务层在异常时判断本次是否已经真正发出请求（供应商适配器可能在 fetch 前抛参数错误）。
+  Object.assign(provider, { submissionAttempts: () => submissionRequests > 0 });
+  // ACT: 只读请求证据供上游记录实际请求体/创建次数；每次生成调用重新计数，异常路径也可读取。
+  Object.assign(provider, { requestEvidence: () => ({
+    requests: latestRequestEvidence.requests,
+    requestBodyBytes: latestRequestEvidence.requestBodyBytes.slice(),
+    responses: latestRequestEvidence.responses.map(item => ({ ...item })),
+  }) });
   return provider;
+}
+
+// ── 模型能力按部署范围过滤：先校验地域/使用范围/端点/输入模态/许可/预算，再记录版本与种子 ──
+
+export type DeploymentModelAdmissionInput = {
+  providerId: string;
+  modelId: string;
+  version: string;
+  region: string;
+  allowedRegions: readonly string[];
+  usage: string;
+  allowedUsage: readonly string[];
+  endpoint: string;
+  allowedEndpoint: string;
+  inputModalities: readonly string[];
+  allowedInputModalities: readonly string[];
+  weightLicense: string;
+  allowedWeightLicenses: readonly string[];
+  estimatedBudget: number;
+  budgetLimit: number;
+  /** 本地是否已有可用权重；无权重时只能由用户手动导入，不自动上传。 */
+  weightsAvailable: boolean;
+  seed?: number;
+  now?: () => number;
+};
+
+export type DeploymentModelAdmissionResult =
+  | { admitted: true; uploaded: 1; modelVersion: string; version: string; taskId: string; seed: number; reasons: [] }
+  | { admitted: false; uploaded: 0; manualImportOnly: boolean; code: "DEPLOYMENT_SCOPE_REJECTED" | "DEPLOYMENT_MANUAL_IMPORT_ONLY"; reasons: string[] };
+
+/**
+ * 模型部署准入：地域、使用范围、端点、输入模态、权重许可与预算任一不匹配即拒绝（0 上传），
+ * 匹配后返回真实模型版本与任务号并记录种子；无权重时只能手动导入，不自动上传。
+ */
+export function admitDeploymentModel(input: DeploymentModelAdmissionInput): DeploymentModelAdmissionResult {
+  const reasons: string[] = [];
+  if (!input.allowedRegions.includes(input.region)) reasons.push(`地域 ${input.region} 不在允许范围`);
+  if (!input.allowedUsage.includes(input.usage)) reasons.push(`使用范围 ${input.usage} 不被允许`);
+  if (!input.endpoint || input.endpoint !== input.allowedEndpoint) reasons.push("模型端点与授权端点不一致");
+  if (!input.inputModalities.length || input.inputModalities.some(modality => !input.allowedInputModalities.includes(modality))) reasons.push("输入模态超出允许范围");
+  if (!input.allowedWeightLicenses.includes(input.weightLicense)) reasons.push(`权重许可 ${input.weightLicense} 不被允许`);
+  if (!Number.isFinite(input.estimatedBudget) || input.estimatedBudget < 0 || !Number.isFinite(input.budgetLimit) || input.estimatedBudget > input.budgetLimit) reasons.push("估算预算超过部署预算上限");
+  if (!input.weightsAvailable) {
+    return {
+      admitted: false,
+      uploaded: 0,
+      manualImportOnly: true,
+      code: "DEPLOYMENT_MANUAL_IMPORT_ONLY",
+      reasons: [...reasons, "本地没有可用权重，只能由用户手动导入，不自动上传"],
+    };
+  }
+  if (reasons.length) return { admitted: false, uploaded: 0, manualImportOnly: false, code: "DEPLOYMENT_SCOPE_REJECTED", reasons };
+  const seed = Number.isSafeInteger(input.seed) ? input.seed! : 0;
+  return {
+    admitted: true,
+    uploaded: 1,
+    modelVersion: input.version,
+    version: input.version,
+    taskId: `media-deploy-${createHash("sha256").update(`${input.providerId}:${input.modelId}:${input.version}:${seed}`).digest("hex").slice(0, 16)}`,
+    seed,
+    reasons: [],
+  };
 }

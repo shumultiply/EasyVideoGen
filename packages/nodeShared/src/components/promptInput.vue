@@ -126,7 +126,7 @@ async function chooseReference(select: () => Reference | undefined | Promise<Ref
     await instance.backspace(cursor.start - cursor.offset);
     if (sender === instance) await instance.setHtml(referenceHtml(resolved));
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "引用素材失败");
+    ElMessage.warning(error instanceof Error ? error.message : "引用素材失败");
   } finally {
     selectingReference.value = false;
   }

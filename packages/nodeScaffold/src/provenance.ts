@@ -118,6 +118,28 @@ export async function captureProvenance(
   return { provenance: { inputs }, inputsHash: await hashProvenance(inputs) };
 }
 
+export type ProvenanceSubmission<T> = {
+  captured?: CapturedProvenance;
+  result: T;
+};
+
+/**
+ * 在发起供应商调用前同步固定本次实际消费的上游内容，并在提交前完成内容哈希，再执行提交。
+ * 供应商返回后只能使用这里带出的快照写入产物版本；生成期间上游切换版本不会改变它。
+ */
+export async function submitWithProvenance<T>(
+  sources: ReadonlyArray<ProvenanceSource>,
+  files: Pick<WorkspaceFiles, "hash"> | undefined,
+  submit: () => Promise<T>,
+): Promise<ProvenanceSubmission<T>> {
+  // ACT: captureProvenance 在首个 await 前同步读取源节点输出与版本；哈希也在提交前完成，不在返回后重读当前文件。
+  const captured = await captureProvenance(sources, files).catch((error) => {
+    console.warn("记录输入哈希失败：", error);
+    return undefined;
+  });
+  return { captured, result: await submit() };
+}
+
 /** 纯函数判定单个输入是否过期；UI 只负责提供当前内容及其哈希。 */
 export function evaluateProvenance(input: ProvenanceInput, current: ProvenanceCurrent): StaleEvaluation | undefined {
   const label = current.label?.trim() || input.nodeId;

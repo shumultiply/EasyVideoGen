@@ -83,7 +83,7 @@ watch(() => [props.context.resource.directory, props.context.resource.path], asy
   .imagePreview {
     box-sizing: border-box; display: flex; flex: 1; min-height: 0; padding: 24px; overflow: auto;
     img { display: block; flex-shrink: 0; margin: auto; max-width: none; object-fit: contain; }
-    .imageError { margin: auto; color: var(--el-color-danger); font-size: 14px; }
+    .imageError { margin: auto; color: var(--el-color-warning); font-size: 14px; }
   }
 }
 </style>

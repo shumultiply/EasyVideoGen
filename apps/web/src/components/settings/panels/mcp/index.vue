@@ -13,7 +13,7 @@
         <h3 id="mcpConnectionTitle">连接状态</h3>
         <el-button text :icon="IconRefresh" :loading="loading" :disabled="saving" @click="refreshStatus">刷新</el-button>
       </div>
-      <el-alert v-if="statusError" :title="statusError" type="error" :closable="false" showIcon />
+      <el-alert v-if="statusError" :title="statusError" type="warning" :closable="false" showIcon />
       <template v-else-if="status">
         <div class="connectionState">
           <el-tag :type="status.enabled ? 'success' : 'info'" effect="plain">{{ status.enabled ? "已开启" : "已关闭" }}</el-tag>
@@ -40,12 +40,29 @@
       <el-input :modelValue="status?.endpoint ?? ''" dir="ltr" readonly aria-label="MCP 服务地址" />
       <p v-if="status?.port" class="description">当前本地监听端口：{{ status.port }}</p>
       <p v-if="status?.port && status.port !== status.preferredPort && !status.error" class="description">首选端口 {{ status.preferredPort }} 已被占用，已顺延至 {{ status.port }}。</p>
-      <el-alert v-if="status?.error" class="listenerError" :title="status.error" type="error" :closable="false" showIcon />
+      <el-alert v-if="status?.error" class="listenerError" :title="status.error" type="warning" :closable="false" showIcon />
       <div class="actions">
         <el-button :icon="IconCopy" :disabled="!mcpSettings.enabled || !status?.endpoint || saving" @click="copyConfig('http')">复制 HTTP 配置</el-button>
         <el-button v-if="status?.stdio" :icon="IconTerminal2" :disabled="!mcpSettings.enabled || saving" @click="copyConfig('stdio')">复制 stdio 配置</el-button>
       </div>
       <p class="description">HTTP 配置包含访问凭证，请仅提供给可信的客户端。</p>
+    </section>
+
+    <section class="settingSection" aria-labelledby="mcpManagementTokenTitle">
+      <div class="settingHeader">
+        <h3 id="mcpManagementTokenTitle">管理令牌</h3>
+        <el-tag v-if="managementToken" type="info" effect="plain">已生成</el-tag>
+      </div>
+      <p class="description">客户端配置里的只读令牌只能查询；管理令牌还能执行写操作，例如时间轴应用（timelineApply）、导出和修改设置。请仅提供给可信的客户端。</p>
+      <p v-if="!managementToken" class="description">尚未生成，首次通过管理令牌访问或点击轮换时自动生成。</p>
+      <p v-else class="description">尾号 {{ managementTokenSuffix }}。默认不显示明文，需要时先确认再显示或复制。</p>
+      <el-input v-if="managementTokenVisible" :modelValue="managementToken" dir="ltr" readonly aria-label="管理令牌" />
+      <div class="actions">
+        <el-button :icon="managementTokenVisible ? IconEyeOff : IconEye" :disabled="!managementToken || rotating" @click="revealManagementToken">{{ managementTokenVisible ? "隐藏" : "显示" }}</el-button>
+        <el-button :icon="IconCopy" :disabled="!managementToken || rotating" @click="copyManagementToken">复制</el-button>
+        <el-button :icon="IconRefresh" :loading="rotating" @click="rotateManagementToken">轮换</el-button>
+      </div>
+      <p class="description">轮换后旧管理令牌立即失效，已连接的 MCP 客户端会断开；当前页面会话保持有效。</p>
     </section>
 
     <section class="settingSection" aria-labelledby="mcpSkillTitle">
@@ -72,8 +89,8 @@
 import { translate } from "@easyvideogen/i18n/vue";
 import { computed, onMounted, ref, watch } from "vue";
 import axios from "axios";
-import { ElMessage, type InputInstance } from "element-plus";
-import { IconCopy, IconDownload, IconFileText, IconRefresh, IconTerminal2 } from "@tabler/icons-vue";
+import { ElMessage, ElMessageBox, type InputInstance } from "element-plus";
+import { IconCopy, IconDownload, IconEye, IconEyeOff, IconFileText, IconRefresh, IconTerminal2 } from "@tabler/icons-vue";
 import { saveSettings, settings } from "@/stores/settings";
 import saveFile from "@/lib/saveFile";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -96,9 +113,14 @@ const mcpSettings = computed(() => {
   return {
     enabled: value.enabled === true,
     token: typeof value.token === "string" ? value.token : "",
+    managementToken: typeof value.managementToken === "string" && value.managementToken.length >= 32 ? value.managementToken : "",
     port: typeof value.port === "number" && Number.isInteger(value.port) && value.port >= 1 && value.port <= 65535 ? value.port : 10588,
   };
 });
+const managementToken = computed(() => mcpSettings.value.managementToken);
+const managementTokenSuffix = computed(() => `…${managementToken.value.slice(-4)}`);
+const managementTokenVisible = ref(false);
+const rotating = ref(false);
 const portDraft = ref<number | undefined>(mcpSettings.value.port);
 watch(() => mcpSettings.value.port, port => { portDraft.value = port; });
 const status = ref<McpStatus>();
@@ -145,7 +167,7 @@ async function setEnabled(enabled: boolean) {
     });
     await refreshStatus();
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     saving.value = false;
   }
@@ -154,7 +176,7 @@ async function setEnabled(enabled: boolean) {
 async function savePort() {
   const port = portDraft.value;
   if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
-    ElMessage.error("端口必须是 1 到 65535 的整数");
+    ElMessage.warning("端口必须是 1 到 65535 的整数");
     return;
   }
   saving.value = true;
@@ -166,7 +188,7 @@ async function savePort() {
     });
     await refreshStatus();
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     saving.value = false;
   }
@@ -196,6 +218,72 @@ async function copyText(content: string, title: string, hasCredential = false) {
   copyVisible.value = true;
 }
 
+async function revealManagementToken() {
+  if (managementTokenVisible.value) {
+    managementTokenVisible.value = false;
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      "管理令牌可执行时间轴应用、导出和修改设置等写操作，拿到它的人可以操作你的项目。确认后明文会显示在当前页面，请勿截屏或分享。",
+      "显示管理令牌",
+      { type: "warning", confirmButtonText: "显示", cancelButtonText: "取消" },
+    );
+  } catch {
+    return;
+  }
+  managementTokenVisible.value = true;
+}
+
+async function copyManagementToken() {
+  if (!managementToken.value) {
+    ElMessage.warning("管理令牌尚未生成，请先点击轮换生成");
+    return;
+  }
+  // ACT: 管理令牌能改项目，复制前同样二次确认；确认框与「显示」共用一次说明。
+  try {
+    await ElMessageBox.confirm(
+      "管理令牌可执行时间轴应用、导出和修改设置等写操作，拿到它的人可以操作你的项目。确认后令牌会写入剪贴板，请只粘贴到可信的客户端。",
+      "复制管理令牌",
+      { type: "warning", confirmButtonText: "复制", cancelButtonText: "取消" },
+    );
+  } catch {
+    return;
+  }
+  await copyText(managementToken.value, "管理令牌", true);
+}
+
+async function rotateManagementToken() {
+  try {
+    await ElMessageBox.confirm(
+      "轮换后旧管理令牌立即失效，已连接的 MCP 客户端会断开；当前页面会话保持有效。需要写操作的客户端请改用新令牌。",
+      "轮换管理令牌",
+      { type: "warning", confirmButtonText: "轮换", cancelButtonText: "取消" },
+    );
+  } catch {
+    return;
+  }
+  rotating.value = true;
+  try {
+    const { data } = await axios.post<{ code: number; data: { managementToken: string } | null; message?: string }>(
+      "/api/mcp/managementToken/rotate", {}, { headers },
+    );
+    if (data.code !== 200 || !data.data?.managementToken) throw new Error(data.message || "轮换失败");
+    // ACT: 轮换响应带新令牌，写回设置 store 让面板重建后仍显示、复制最新值；保存接口仍以服务端当前值为准。
+    const rawMcp = settings.value.mcp;
+    const mcp = rawMcp && typeof rawMcp === "object" && !Array.isArray(rawMcp) ? rawMcp as Record<string, unknown> : {};
+    settings.value = { ...settings.value, mcp: { ...mcp, managementToken: data.data.managementToken } };
+    managementTokenVisible.value = false;
+    ElMessage.success("管理令牌已轮换，旧令牌已失效");
+    await refreshStatus();
+  } catch {
+    // ACT: 失败时旧令牌可能仍有效，也可能服务端已轮换但响应丢失；只提示下一步，不展示原始异常。
+    ElMessage.warning("管理令牌没有轮换成功，请刷新页面确认当前状态后重试");
+  } finally {
+    rotating.value = false;
+  }
+}
+
 async function handleSkill(action: "view" | "copy" | "download") {
   skillAction.value = action;
   try {
@@ -208,7 +296,7 @@ async function handleSkill(action: "view" | "copy" | "download") {
     if (action === "view") skillVisible.value = true;
     else await copyText(skillContent.value, "Skill");
   } catch (error) {
-    ElMessage.error(errorMessage(error));
+    ElMessage.warning(errorMessage(error));
   } finally {
     skillAction.value = "";
   }

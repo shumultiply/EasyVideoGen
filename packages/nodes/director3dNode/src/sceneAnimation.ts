@@ -44,7 +44,7 @@ export const directorPlanSchema = z.strictObject({
   if (frameCount > 2000) context.addIssue({ code: "custom", path: ["tracks"], message: "场景动画最多包含 2000 个关键帧" });
 });
 export type DirectorPlan = z.infer<typeof directorPlanSchema>;
-export type DirectorPlanItem = DirectorPlan & { id: string; instruction?: string };
+export type DirectorPlanItem = DirectorPlan & { id: string; instruction?: string; sceneRef?: { path: string; sha: string } };
 export type DirectorGeneration = { id: string; instruction: string; error?: string };
 
 export function prepareSceneAnimation(runtime: SceneRuntime, value: DirectorPlan) {

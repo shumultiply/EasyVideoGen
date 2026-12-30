@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as zod from "zod";
 import { toolMetadataSchema, toolNameSchema, type ToolMetadata, type ToolPlugin } from "@easyvideogen/tools-scaffold/runtime";
+import { timelinePureEditNames } from "@easyvideogen/node-shared/timeline";
 import conf from "@/utils/conf";
 
 export { toolNameSchema } from "@easyvideogen/tools-scaffold/runtime";
@@ -29,6 +30,12 @@ export function parseTool(source: string, name: string) {
     if (metadata.name !== name) throw new Error("name");
   } catch {
     throw Object.assign(new Error("工具元数据无效，或文件名与工具名称不一致"), { status: 400 });
+  }
+  // ACT: 插件只能贡献共享命令目录里的原生命令；未知命令在安装/读取时失败，避免运行时才炸或绕过事务。
+  for (const action of metadata.timelineActions) {
+    if (action.command && !(timelinePureEditNames as readonly string[]).includes(action.command.name)) {
+      throw Object.assign(new Error(`时间轴动作 ${action.id} 引用了未知时间轴命令：${action.command.name}`), { status: 400 });
+    }
   }
   const client = parseToolClient(source);
   if (metadata.components.length && !client) throw Object.assign(new Error("工具声明了组件但缺少客户端界面"), { status: 400 });
@@ -63,7 +70,39 @@ export function getToolConfig(metadata: ToolMetadata): Record<string, unknown> {
     .filter(rule => typeof rule.field === "string" && rule.value !== undefined)
     .map(rule => [rule.field, rule.value]));
   const saved = conf.get("toolConfigs", {});
-  return { ...defaults, ...(Object.hasOwn(saved, metadata.name) ? saved[metadata.name] : {}) };
+  const config = { ...defaults, ...(Object.hasOwn(saved, metadata.name) ? saved[metadata.name] : {}) };
+  // ACT: 联网搜索插件本身是通用的（DuckDuckGo / DeepSeek 官方搜索 / Tavily），
+  // 用户未单独配置搜索 Key、又已配置官方 DeepSeek Key 时，复用该 Key 作为默认搜索服务，
+  // 避免 DuckDuckGo 在部分网络不可用导致主 Agent 完全无法联网；用户显式配置永远优先。
+  if (metadata.name === "webSearch") {
+    const ownKey = typeof (saved as Record<string, unknown>)?.[metadata.name] === "object"
+      ? ((saved as Record<string, Record<string, unknown>>)[metadata.name]?.apiKey)
+      : undefined;
+    const provider = config.provider;
+    if ((provider === undefined || provider === "duckduckgo") && (typeof ownKey !== "string" || !ownKey.trim())) {
+      const officialKey = configuredOfficialDeepSeekKey();
+      if (officialKey) {
+        config.provider = "deepseek";
+        config.apiKey = officialKey;
+      }
+    }
+  }
+  return config;
+}
+
+/** 已在模型设置里填写的官方 DeepSeek Key（仅 api.deepseek.com 官方端点）。 */
+function configuredOfficialDeepSeekKey(): string | undefined {
+  const providers = conf.get("settings", {}) as { customProviders?: unknown };
+  if (!Array.isArray(providers.customProviders)) return undefined;
+  for (const item of providers.customProviders) {
+    if (!item || typeof item !== "object") continue;
+    const provider = item as { apiUrl?: unknown; apiKey?: unknown };
+    if (typeof provider.apiUrl !== "string" || typeof provider.apiKey !== "string" || !provider.apiKey.trim()) continue;
+    try {
+      if (new URL(provider.apiUrl).hostname === "api.deepseek.com") return provider.apiKey.trim();
+    } catch { /* 非法 URL 忽略 */ }
+  }
+  return undefined;
 }
 
 export async function listTools() {

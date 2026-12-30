@@ -47,9 +47,22 @@ async function notifyDesktopReady(failed = false) {
   if (!response.ok) throw new Error((await response.json()).message || `通知桌面就绪失败（${response.status}）`);
 }
 
+// ACT: 管理 cookie 只能经 /api/settings/managementSession 在可信来源校验后签发（获取 / 与 /index.html 不再注入）；
+// 必须在初始化时先换取同站 HttpOnly 管理会话再读设置（设置读取要求管理凭证），失败明确报错而不是静默继续。
+async function ensureManagementSession() {
+  if (actualPlatform.isDesktop) return;
+  const response = await fetch("/api/settings/managementSession", { headers: { "x-easyvideogen-workspace": "1" } });
+  if (response.ok) return;
+  const detail = await response.json().catch(() => undefined) as { message?: unknown } | undefined;
+  throw new Error(typeof detail?.message === "string" && detail.message
+    ? detail.message
+    : `初始化管理会话失败（${response.status}），请刷新页面重试`);
+}
+
 async function start() {
   // ACT: 已安装客户端的自动更新不经过 NSIS；启动时阻止缺少所需 API 的旧 WebView2 进入业务页面。
   if (requiresWebView2Update) throw new Error("当前 Microsoft Edge WebView2 Runtime 版本过旧。请以管理员身份运行微软最新版安装器；若仍提示已安装，请修复 WebView2 或联系管理员检查更新服务。更新完成后，请完全退出 EasyVideoGen 再重新打开。");
+  await ensureManagementSession();
   await loadSettings();
   app.use(createPinia().use(createPersistedState({ storage: settingsStorage })));
   app.use(router);
@@ -71,18 +84,27 @@ async function start() {
 start().catch(async (error) => {
   console.error("页面初始化失败：", error);
   if (isMounted) app.unmount();
+  const detail = error instanceof Error ? error.message : String(error);
   createApp({
     render: () => h(ElResult, {
-      icon: "error",
-      title: requiresWebView2Update ? translate("需要更新 WebView2") : translate("启动失败"),
-      subTitle: error instanceof Error ? error.message : translate("无法加载应用，请重试。"),
+      icon: "warning",
+      title: translate("启动没有完成"),
+      subTitle: requiresWebView2Update
+        ? translate("需要更新 WebView2 后重新打开应用。")
+        : translate("应用没有完成启动，可以重试。"),
     }, {
-      extra: () => [h(ElButton, {
-        type: "primary",
-        onClick: () => requiresWebView2Update
-          ? window.open("https://developer.microsoft.com/microsoft-edge/webview2/#download", "_blank")
-          : window.location.reload(),
-      }, () => requiresWebView2Update ? translate("前往微软官网更新") : translate("重试"))],
+      extra: () => [
+        h(ElButton, {
+          type: "primary",
+          onClick: () => requiresWebView2Update
+            ? window.open("https://developer.microsoft.com/microsoft-edge/webview2/#download", "_blank")
+            : window.location.reload(),
+        }, () => requiresWebView2Update ? translate("前往微软官网更新") : translate("重试")),
+        h("details", { class: "startupFailureDetails" }, [
+          h("summary", null, translate("技术详情")),
+          h("pre", null, detail),
+        ]),
+      ],
     }),
   }).mount("#app");
   await nextTick();

@@ -1,0 +1,397 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-12",
+  "policy": {
+    "vendored": "许可证允许修改与再分发（MIT/Apache-2.0/BSD/Unlicense）；保留上游 LICENSE/NOTICE 与 commit，修改处标注。",
+    "ported": "只借鉴机制并在本仓库重写，不复制上游代码。",
+    "preset": "以外部 MCP/CLI 配置接入，不在仓库分发上游代码。",
+    "reference-only": "许可证与当前分发不兼容（AGPL/GPL/商业/自定义），或未核实；不复制代码。",
+    "not-vendored": "许可证允许，但体积/运行时/架构不匹配；保留上游入口，后续按需接入。",
+    "unverified": "仓库/许可/真实性未核实，暂不引入。"
+  },
+  "entries": [
+    {
+      "name": "fcp-mcp-server",
+      "repo": "https://github.com/DareDev256/fcp-mcp-server",
+      "license": "MIT",
+      "disposition": "vendored",
+      "path": "integrations/vendor/fcp-mcp-server",
+      "commit": "e610d3caba307992c2ab2d6e2bb48a27ac65fb26",
+      "note": "FCPXML 读取/编辑/生成、QC、撤销 journal、审阅门；Python MCP，作为可选 sidecar。"
+    },
+    {
+      "name": "ffmpeg-skill",
+      "repo": "https://github.com/kajisho5/ffmpeg-skill",
+      "license": "MIT",
+      "disposition": "vendored",
+      "path": "integrations/vendor/ffmpeg-skill",
+      "commit": "b94e605d6ed5deb0d89113c92dad1248013f6793",
+      "note": "Agent Skill + 41 个 FFmpeg 脚本 + 契约派生 MCP；保留 SKILL.md/references/scripts/mcp/templates。"
+    },
+    {
+      "name": "VibeVideoAgent",
+      "repo": "https://github.com/Kling-Keye/VibeVideoAgent",
+      "license": "MIT",
+      "disposition": "vendored",
+      "path": "integrations/vendor/vibeVideoAgent",
+      "commit": "06574d276dd7517276e7047565c32b221b7eb194",
+      "note": "需求账本/离线 probe/DeliverySpec 的 Python MCP 参考；离线信号已另在服务端实现。"
+    },
+    {
+      "name": "HyperFrames skills",
+      "repo": "https://github.com/heygen-com/hyperframes",
+      "license": "Apache-2.0",
+      "disposition": "vendored",
+      "path": "integrations/skills/hyperframes",
+      "commit": "5b1986f10a520dec786fe71c4100292a23337f5d",
+      "note": "仅 vendored 6 个 Agent Skill（motion/captions/seam 等）；运行时、模板与示例字体未引入，作为动效/字幕设计参考。"
+    },
+    {
+      "name": "Yap Studio skills",
+      "repo": "https://github.com/cathrynlavery/yap-studio",
+      "license": "Apache-2.0",
+      "disposition": "vendored",
+      "path": "integrations/skills/yap",
+      "commit": "7c26bbd17a1840b44c0c06df1f6ae862e8b6fbf8",
+      "note": "仅 vendored verify-video/voiceover/edit 技能；verify gate 与 taste rules 供流程设计参考。"
+    },
+    {
+      "name": "kinocut",
+      "repo": "https://github.com/KyaniteLabs/kinocut",
+      "license": "Apache-2.0",
+      "disposition": "ported",
+      "note": "preflight/质量闸门/Video Receipt 思路已落地为导出前校验、全解码、回执；不复制其 200+ 工具。"
+    },
+    {
+      "name": "auto-editor",
+      "repo": "https://github.com/WyattBlue/auto-editor",
+      "license": "Unlicense",
+      "disposition": "ported",
+      "note": "静音检测语义已落地为 ffmpeg 插件 detectSilence；未引入 Nim 二进制。"
+    },
+    {
+      "name": "PySceneDetect",
+      "repo": "https://github.com/Breakthrough/PySceneDetect",
+      "license": "BSD-3-Clause",
+      "disposition": "ported",
+      "note": "场景切换语义已落地为 ffmpeg 插件 detectScenes（scene 分数）；不引入 OpenCV 依赖。"
+    },
+    {
+      "name": "OpenTimelineIO",
+      "repo": "https://github.com/AcademySoftwareFoundation/OpenTimelineIO",
+      "license": "Apache-2.0",
+      "disposition": "ported",
+      "note": "OTIO 有限子集导出已自研（轨道/片段/源引用/裁剪/空隙/文字 marker），未引入 Python/C++ 库。"
+    },
+    {
+      "name": "FableCut",
+      "repo": "https://github.com/ronak-create/FableCut",
+      "license": "MIT",
+      "disposition": "reference-only",
+      "note": "只读设计参考：属性级并发/独立 undo；尚未在本仓库重写。"
+    },
+    {
+      "name": "WeftCut",
+      "repo": "https://github.com/WeftCut/WeftCut",
+      "license": "MIT",
+      "disposition": "reference-only",
+      "note": "只读设计参考：Timeline diff + Approve/Revert；UI 高亮尚未做。"
+    },
+    {
+      "name": "fcp-mcp-server FCPXML",
+      "repo": "https://github.com/DareDev256/fcp-mcp-server",
+      "license": "MIT",
+      "disposition": "reference-only",
+      "note": "FCPXML/有理数时间/审阅门设计参考；FCPXML 导出尚未做。"
+    },
+    {
+      "name": "Oh My Cassette",
+      "repo": "",
+      "license": "MIT",
+      "disposition": "unverified",
+      "note": "catalog 中原 URL 已 404；仅保留设计参考，待核实后再评估。"
+    },
+    {
+      "name": "kinocut MCP",
+      "repo": "https://github.com/KyaniteLabs/kinocut",
+      "license": "Apache-2.0",
+      "disposition": "preset",
+      "note": "uvx --from kinocut==2.3.0 kino --mcp；可选外部质检/剪辑 MCP。"
+    },
+    {
+      "name": "ffmpeg-mcp-studio",
+      "repo": "https://pypi.org/project/ffmpeg-mcp-studio/",
+      "license": "MIT",
+      "disposition": "preset",
+      "note": "29 工具、render_composition/dry_run；可选外部 MCP。"
+    },
+    {
+      "name": "Cutbolt",
+      "repo": "https://github.com/skulitom/Cutbolt",
+      "license": "MIT",
+      "disposition": "preset",
+      "note": "Rust 本地引擎，MCP 默认 18/全量 86；可选外部 MCP。"
+    },
+    {
+      "name": "Smashcut",
+      "repo": "https://github.com/legostin/smashcut",
+      "license": "MIT",
+      "disposition": "preset",
+      "note": "本地 studio MCP；任务即 commit/scene 锁定设计参考。"
+    },
+    {
+      "name": "fcp-mcp-server PyPI",
+      "repo": "https://pypi.org/project/fcp-mcp-server/",
+      "license": "MIT",
+      "disposition": "preset",
+      "note": "uvx fcp-mcp-server；与 vendored 版本二选一。"
+    },
+    {
+      "name": "Concat",
+      "repo": "https://github.com/jub0t/Concat",
+      "license": "AGPL-3.0-or-later",
+      "disposition": "reference-only",
+      "note": "只借字幕跟随/单一 dispatch/磁吸设计，不能复制代码；商业双许可需单独授权。"
+    },
+    {
+      "name": "OpenChatCut",
+      "repo": "https://github.com/0xsline/OpenChatCut",
+      "license": "AGPL-3.0",
+      "disposition": "reference-only",
+      "note": "draft session/审阅/原子 undo 设计参考，不能复制代码。"
+    },
+    {
+      "name": "Remotion",
+      "repo": "https://github.com/remotion-dev/remotion",
+      "license": "Remotion License（非 OSI）",
+      "disposition": "reference-only",
+      "note": "不作为默认渲染后端，不复制代码；自动化按渲染计费。"
+    },
+    {
+      "name": "Kdenlive / Shotcut",
+      "repo": "https://github.com/KDE/kdenlive",
+      "license": "GPL-3.0+",
+      "disposition": "reference-only",
+      "note": "GPL 代码不能并入当前分发；只借声明式工程与 melt CLI 思路。"
+    },
+    {
+      "name": "MLT",
+      "repo": "https://github.com/mltframework/mlt",
+      "license": "LGPL-2.1",
+      "disposition": "reference-only",
+      "note": "可作外部渲染器，不复制代码；LGPL 动态链接/分发义务需单独评估。"
+    },
+    {
+      "name": "CapCut / 剪映",
+      "repo": "https://www.capcut.com/",
+      "license": "商业/封闭",
+      "disposition": "reference-only",
+      "note": "草稿加密，不逆向；只做竞品参考。"
+    },
+    {
+      "name": "DaVinci Resolve",
+      "repo": "https://www.blackmagicdesign.com/",
+      "license": "商业",
+      "disposition": "reference-only",
+      "note": "行业信号；不集成其 SDK。"
+    },
+    {
+      "name": "Adobe Premiere",
+      "repo": "https://www.adobe.com/",
+      "license": "商业",
+      "disposition": "reference-only",
+      "note": "MCP 私有测试；不集成。"
+    },
+    {
+      "name": "ChatCut",
+      "repo": "https://chatcut.app/",
+      "license": "商业 SaaS",
+      "disposition": "reference-only",
+      "note": "project targeting/读回验证参考，不复制。"
+    },
+    {
+      "name": "HunyuanVideo-1.5",
+      "repo": "https://github.com/Tencent-Hunyuan/HunyuanVideo-1.5",
+      "license": "tencent-hunyuan-community（非 OSI）",
+      "disposition": "reference-only",
+      "note": "地域排除 EU/UK/KR，不随包分发权重；只作 BYO 生成源。"
+    },
+    {
+      "name": "OpenMontage",
+      "repo": "https://github.com/OpenMontageInc/OpenMontage",
+      "license": "AGPL-3.0",
+      "disposition": "reference-only",
+      "note": "AGPL-3.0（已核实）；不复制代码，也不依赖其异常增长数据。"
+    },
+    {
+      "name": "OpenMotion",
+      "repo": "https://github.com/nexu-io/openmotion",
+      "license": "Apache-2.0",
+      "disposition": "not-vendored",
+      "note": "仓库约 1GB（模板/设计系统/素材）；只参考 Motion.md/导出冻结，不整包放入。"
+    },
+    {
+      "name": "HyperFrames runtime",
+      "repo": "https://github.com/heygen-com/hyperframes",
+      "license": "Apache-2.0",
+      "disposition": "not-vendored",
+      "note": "仅技能 vendored；运行时/Studio 未引入，后续做隔离渲染插件再评估。"
+    },
+    {
+      "name": "Revideo",
+      "repo": "https://github.com/midrender/revideo",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "场景 DSL 异构，暂不引入。"
+    },
+    {
+      "name": "fframes",
+      "repo": "https://github.com/dmtrKovalenko/fframes",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "Rust 帧函数，观察。"
+    },
+    {
+      "name": "FunClip",
+      "repo": "https://github.com/modelscope/FunClip",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "ASR sidecar 候选；时间戳能力后续做自动字幕再引入。"
+    },
+    {
+      "name": "MoneyPrinterTurbo",
+      "repo": "https://github.com/harry0703/MoneyPrinterTurbo",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "只借增量重渲/进度，不 sidecar。"
+    },
+    {
+      "name": "OpenCreator",
+      "repo": "https://github.com/krillinai/OpenCreator",
+      "license": "Apache-2.0",
+      "disposition": "not-vendored",
+      "note": "Agent bridge/Runtime 分层参考。"
+    },
+    {
+      "name": "rea-video",
+      "repo": "https://github.com/JuneYaooo/rea-video",
+      "license": "Apache-2.0",
+      "disposition": "not-vendored",
+      "note": "参考片只读导入器候选，后续接入。"
+    },
+    {
+      "name": "vdeconstruct",
+      "repo": "https://github.com/alanl1234/AIGC-VideoDeconstruct",
+      "license": "Apache-2.0",
+      "disposition": "not-vendored",
+      "note": "补丁模型/只读分析参考，后续接入。"
+    },
+    {
+      "name": "Soloom",
+      "repo": "https://www.npmjs.com/package/@soloom/soloom",
+      "license": "Apache-2.0",
+      "disposition": "unverified",
+      "note": "GitHub 404，仅 npm 包可证；不引入。"
+    },
+    {
+      "name": "Beatoven",
+      "repo": "https://pypi.org/project/beatoven/",
+      "license": "MIT",
+      "disposition": "unverified",
+      "note": "0★ alpha；不引入。"
+    },
+    {
+      "name": "Open Generative AI",
+      "repo": "https://github.com/Anil-matcha/Open-Generative-AI",
+      "license": "MIT",
+      "disposition": "reference-only",
+      "note": "模型目录结构化参考；不相关产品。"
+    },
+    {
+      "name": "OpenCut",
+      "repo": "https://github.com/OpenCut-app/OpenCut",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "MCP 未发布；架构样本。"
+    },
+    {
+      "name": "Cutia",
+      "repo": "https://github.com/msgbyte/cutia",
+      "license": "MIT",
+      "disposition": "not-vendored",
+      "note": "OpenCut 旧版 fork；不直接依赖。"
+    },
+    {
+      "name": "Cassette-Editor",
+      "repo": "https://arxiv.org/abs/2610.37690",
+      "license": "CC-BY-4.0（论文）",
+      "disposition": "reference-only",
+      "note": "主 harness 未公开；只借规则簿/执行器设计。"
+    },
+    {
+      "name": "AVCodeEdit",
+      "repo": "https://arxiv.org/abs/2611.41298",
+      "license": "论文/评测集",
+      "disposition": "reference-only",
+      "note": "评测骨架参考。"
+    },
+    {
+      "name": "VEDIT-Bench",
+      "repo": "https://arxiv.org/abs/2611.40100",
+      "license": "论文/评测集",
+      "disposition": "reference-only",
+      "note": "评测层参考。"
+    },
+    {
+      "name": "TwelveLabs MCP",
+      "repo": "https://www.twelvelabs.io/",
+      "license": "商业 SaaS",
+      "disposition": "reference-only",
+      "note": "托管感知外脑，备选。"
+    },
+    {
+      "name": "VideoDB",
+      "repo": "https://www.videodb.io/",
+      "license": "商业 SaaS",
+      "disposition": "reference-only",
+      "note": "托管索引/语义剪辑，备选。"
+    },
+    {
+      "name": "Shotstack / Creatomate",
+      "repo": "https://shotstack.io/",
+      "license": "商业 API",
+      "disposition": "reference-only",
+      "note": "云渲染备选。"
+    },
+    {
+      "name": "opencut",
+      "repo": "https://github.com/OpenCut-app/OpenCut",
+      "license": "MIT",
+      "disposition": "reference-only",
+      "note": "浏览器剪辑、隐私优先；MCP 仅在路线图未发布，旧版归档 opencut-classic。只取行为事实，不引入图标/代码/示例/标识。",
+      "rights": {
+        "sourceKey": "source0070",
+        "declaredVersion": "0.9.0",
+        "declaredCapabilities": [
+          "browserTimelineEdit",
+          "mcpBridge",
+          "rustKernelRender"
+        ],
+        "probe": {
+          "measuredVersion": "0.7.2",
+          "probedCapabilities": [
+            "browserTimelineEdit"
+          ],
+          "failed": false
+        },
+        "authorization": {
+          "allowedCapabilities": [
+            "browserTimelineEdit"
+          ],
+          "authorizedVersion": "0.7.2"
+        },
+        "note": "静态声明版本 0.9.0 与实测 0.7.2 不一致时以实测为准；未发布的 MCP 与重写中的 Rust 内核标未核验。"
+      }
+    }
+  ]
+}

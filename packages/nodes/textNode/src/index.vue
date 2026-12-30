@@ -9,7 +9,7 @@
     :bottomWidth="660"
     @fullscreen="fullscreen = true; editing = true">
     <div class="textContent" :class="{ empty: !outputs.text.value.trim(), resized }">
-      <el-alert v-if="documentState.error" :title="documentState.error" type="error" :closable="false" showIcon>
+      <el-alert v-if="documentState.error" :title="documentState.error" type="warning" :closable="false" showIcon>
         <el-button text size="small" :disabled="generating || textReloading" @click="editing = true">查看并复制当前正文</el-button>
         <el-button text size="small" :disabled="generating" :loading="textReloading" @click="reloadText">重新读取磁盘</el-button>
       </el-alert>
@@ -55,8 +55,9 @@ import { IconEdit, IconFileText, IconSparkles, IconArrowUp } from "@tabler/icons
 import { nodeSkeleton, nodeTools, useNode, z, type NodeAiModel, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
 import { groupNodeModels } from "@easyvideogen/node-shared/groupNodeModels";
 import { useNodeReferences } from "@easyvideogen/node-shared/useNodeReferences";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import {
-  cameraMoveValues, compileShotPrompt, dialectOfModel, finalPromptMarker, hashShotPlan, hashShotPrompt,
+  cameraMoveValues, compileShotPrompt, dialectOfModel, finalPromptMarker, hashShotPlan, hashShotPrompt, promptMaterialIdentity,
   shotIrSchema, shotPromptSourceVersion, shotTypeValues,
 } from "@easyvideogen/node-shared/shot";
 import markdownEditor from "./markdownEditor.vue";
@@ -96,6 +97,7 @@ const data = computed(() => node.data as typeof node.data & {
   prompt?: string; promptModel?: PromptModel; model?: string; textPath?: string; textSnapshot?: string; textReady?: boolean;
   sourceVersion?: number; shotPlanHash?: string; promptHash?: string;
   promptMode?: string; promptProviderId?: string; promptModelId?: string; promptHasStartFrame?: boolean;
+  promptHasLastFrame?: boolean; promptMaterialIdentity?: string;
   promptAdapter?: string; promptAdapterRevision?: number;
   promptSubjectImageSlots?: number[]; promptSubjectSlots?: { subjectId: string; slot: number }[];
 });
@@ -129,8 +131,7 @@ function saveText(value: string) {
       documentState.error = "";
     }
   }).catch(error => {
-    documentState.error = (error as { response?: { data?: { message?: string } } })?.response?.data?.message
-      || (error instanceof Error ? error.message : "文本保存失败");
+    documentState.error = userFacingErrorMessage(error, "文本保存失败");
     throw error;
   });
   return textSaving;
@@ -191,9 +192,8 @@ async function loadText(fromDisk = false) {
     documentState.dirty = false;
     documentState.error = "";
   } catch (error) {
-    documentState.error = (error as { response?: { data?: { message?: string } } })?.response?.data?.message
-      || (error instanceof Error ? error.message : "文本加载失败");
-    ElMessage.error(documentState.error);
+    documentState.error = userFacingErrorMessage(error, "文本加载失败");
+    ElMessage.warning(documentState.error);
   } finally { textReloading.value = false; }
 }
 
@@ -216,7 +216,7 @@ watch(() => outputs.value.text.value, async (value) => {
   documentState.dirty = true;
   if (generating.value) return;
   try { await saveText(value); }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : "文本保存失败"); }
+  catch (error) { ElMessage.warning(userFacingErrorMessage(error, "文本保存失败")); }
 }, { flush: "sync" });
 nodeEvent.on("copy", () => {
   if (!textReady.value) throw new Error("文本尚未加载");
@@ -235,7 +235,7 @@ async function loadModels() {
       model.value = first ? JSON.stringify([first.providerId, first.modelId]) : "";
     }
   } catch (error) {
-    if (error instanceof Error && error.name !== "AbortError") ElMessage.error(error.message);
+    if (error instanceof Error && error.name !== "AbortError") ElMessage.warning(userFacingErrorMessage(error, "模型读取失败"));
   } finally {
     modelsLoading.value = false;
   }
@@ -262,11 +262,11 @@ async function generateText() {
     });
     outputs.value.text.value = result.text;
   } catch (error) {
-    if (error instanceof Error && error.name !== "AbortError") ElMessage.error(error.message);
+    if (error instanceof Error && error.name !== "AbortError") ElMessage.warning(userFacingErrorMessage(error, "文本生成失败"));
   } finally {
     // 卸载会取消请求并停止 watcher，生成收尾必须自行保存已收到的正文。
     try { await saveText(outputs.value.text.value); }
-    catch (error) { ElMessage.error(error instanceof Error ? error.message : "文本保存失败"); }
+    catch (error) { ElMessage.warning(userFacingErrorMessage(error, "文本保存失败")); }
     generating.value = false;
   }
 }
@@ -327,9 +327,26 @@ nodeTools.register({
 });
 
 // ACT: A9 正文只从 ShotIR 编译，正文与哈希一次写入；手工改正文或换 ShotIR 后旧哈希不再匹配，提交入口会拒绝。
+const promptMaterialReferenceSchema = z.strictObject({
+  path: z.string().trim().min(1).max(2048),
+  mimeType: z.string().trim().min(1).max(128).optional(),
+});
+const promptMaterialOrderSchema = z.union([
+  z.strictObject({ type: z.enum(["image", "video", "audio"]), index: z.number().int().min(0).max(63), subjectId: z.string().trim().min(1).max(128).optional() }),
+  z.strictObject({ type: z.enum(["firstFrame", "lastFrame", "text"]) }),
+]);
+const promptMaterialsSchema = z.strictObject({
+  firstFrame: promptMaterialReferenceSchema.optional(),
+  lastFrame: promptMaterialReferenceSchema.optional(),
+  images: z.array(promptMaterialReferenceSchema).max(64).optional(),
+  videos: z.array(promptMaterialReferenceSchema).max(64).optional(),
+  audios: z.array(promptMaterialReferenceSchema).max(64).optional(),
+  referenceOrder: z.array(promptMaterialOrderSchema).max(256).optional(),
+  versions: z.record(z.string(), z.number()).optional(),
+});
 nodeTools.register({
   name: "compileShotPrompt",
-  description: "按 ShotIR 编译正式 A9 正文并写入当前节点，保存 sourceVersion=2、shotPlanHash、promptHash、mode/providerId/modelId、adapter.prompt/revision、首帧条件与角色图片槽位签名。编译结果不是用户确认：最终 Prompt（含本次引用绑定）会在生成确认卡中完整展示，用户明确批准后才计费。修改 ShotIR、模型、mode、adapter、首帧条件或角色槽位后旧正文签名失效，不能手改正文冒充同源",
+  description: "按 ShotIR 编译正式 A9 正文并写入当前节点，保存 sourceVersion=2、shotPlanHash、promptHash、mode/providerId/modelId、adapter.prompt/revision、首帧/尾帧条件、角色图片槽位与真实素材身份签名。编译结果不是用户确认：最终 Prompt（含本次引用绑定）会在生成确认卡中完整展示，用户明确批准后才计费。修改 ShotIR、模型、mode、adapter、首帧/尾帧条件、角色槽位或真实素材（首尾帧/图片/视频/音频路径、顺序、版本、referenceOrder）后旧正文签名失效，不能手改正文冒充同源。未传 hasLastFrame 或完整 materials 时，尾帧条件与素材身份签名不完整，该正文不会被当作可复用同源正文（生成时会重新编译）",
   parameters: z.strictObject({
     shotPlan: shotIrSchema,
     providerId: z.string().trim().min(1).max(96).optional(),
@@ -342,8 +359,10 @@ nodeTools.register({
     ]).optional().describe("目标视频节点的实际生成模式（如 startFrameOptional、startEndRequired、endFrameOptional 或 text）；图生视频必须传带首帧的模式，省略按 text"),
     hasStartFrame: z.boolean().optional().describe("目标视频节点本次是否真实挂载了首帧。只有 true 才允许删减人物外观、场景与光色；startFrameOptional 只有一张尾帧时不能传 true"),
     subjectImageSlots: z.array(z.number().int().positive()).max(64).optional().describe("角色 subject 顺序对应的真实 reference_image 槽位（1 基）；只有角色参考图可以占用，场景/产品/首尾帧不得占位"),
+    hasLastFrame: z.boolean().optional().describe("目标视频节点本次是否真实挂载了尾帧；省略按没有尾帧写入签名，实际有尾帧时旧正文不会被当作同源复用"),
+    materials: promptMaterialsSchema.optional().describe("编译时实际会提交的素材快照：firstFrame/lastFrame 路径与 mimeType、images/videos/audios 顺序、referenceOrder、versions（路径→版本号）。与 mediaGeneration 共用同一规范化函数计算 promptMaterialIdentity；省略时不写入该字段，最终正文不会被当作可复用同源正文"),
   }).refine(value => (value.providerId === undefined) === (value.modelId === undefined), "providerId 与 modelId 必须同时提供"),
-  async execute({ shotPlan, providerId, modelId, mode, hasStartFrame, subjectImageSlots }) {
+  async execute({ shotPlan, providerId, modelId, mode, hasStartFrame, subjectImageSlots, hasLastFrame, materials }) {
     if (!textReady.value) throw new Error("文本尚未加载");
     if (generating.value) throw new Error("文本生成中，请稍后编译");
     const mediaModels = await ai.getMediaModels().catch(() => []);
@@ -368,6 +387,17 @@ nodeTools.register({
       const subject = shotPlan.subject[index];
       return subject ? [{ subjectId: subject.id, slot }] : [];
     });
+    const materialIdentity = materials ? promptMaterialIdentity({
+      hasStartFrame: hasStartFrame === true,
+      hasLastFrame: hasLastFrame === true,
+      ...(materials.firstFrame ? { firstFrame: materials.firstFrame } : {}),
+      ...(materials.lastFrame ? { lastFrame: materials.lastFrame } : {}),
+      ...(materials.images ? { images: materials.images } : {}),
+      ...(materials.videos ? { videos: materials.videos } : {}),
+      ...(materials.audios ? { audios: materials.audios } : {}),
+      ...(materials.referenceOrder ? { referenceOrder: materials.referenceOrder } : {}),
+      versions: new Map(Object.entries(materials.versions ?? {})),
+    }) : undefined;
     const text = `${body}\n\n${finalPromptMarker}`;
     if (outputs.value.text.value === text) await saveText(text);
     else { outputs.value.text.value = text; await textSaving; }
@@ -379,6 +409,9 @@ nodeTools.register({
     data.value.promptProviderId = providerId;
     data.value.promptModelId = modelId;
     data.value.promptHasStartFrame = hasStartFrame === true;
+    data.value.promptHasLastFrame = hasLastFrame === true;
+    if (materialIdentity !== undefined) data.value.promptMaterialIdentity = materialIdentity;
+    else delete data.value.promptMaterialIdentity;
     data.value.promptAdapter = adapter?.prompt;
     data.value.promptAdapterRevision = adapter?.revision;
     data.value.promptSubjectImageSlots = slots;
@@ -394,6 +427,8 @@ nodeTools.register({
       promptProviderId: data.value.promptProviderId,
       promptModelId: data.value.promptModelId,
       promptHasStartFrame: data.value.promptHasStartFrame,
+      promptHasLastFrame: data.value.promptHasLastFrame,
+      ...(materialIdentity !== undefined ? { promptMaterialIdentity: materialIdentity } : {}),
       promptAdapter: data.value.promptAdapter,
       promptAdapterRevision: data.value.promptAdapterRevision,
       promptSubjectImageSlots: data.value.promptSubjectImageSlots,

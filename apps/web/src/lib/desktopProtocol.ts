@@ -28,7 +28,7 @@ export function registerDesktopProtocol() {
     }
     pending.add(key);
     queue = queue.then(() => confirmInstall(request)).catch(error => {
-      ElMessage.error(error instanceof Error ? error.message : "安装插件失败");
+      ElMessage.warning(error instanceof Error ? error.message : "安装插件失败");
     }).finally(() => pending.delete(key));
   };
   window.addEventListener("easyvideogen:install-plugin", handleInstall);
@@ -73,7 +73,7 @@ export function registerDesktopProtocol() {
           message = t`安装接口返回异常（HTTP ${response.status}），请重启或更新 EasyVideoGen 后重试。`;
         }
       }
-      ElMessage({ type: "error", message: `${labels[request.type]}“${request.fileName}”安装失败：${message}`, duration: 10000, showClose: true });
+      ElMessage({ type: "warning", message: `${labels[request.type]}“${request.fileName}”安装失败：${message}`, duration: 10000, showClose: true });
     } finally {
       loading.close();
     }

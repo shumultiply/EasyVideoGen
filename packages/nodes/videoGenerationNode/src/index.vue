@@ -16,6 +16,7 @@
       <el-button :icon="IconLayersSubtract" text :disabled="!outputFile || generating || deleting || uploading || actions?.processing" @click.stop="actions?.open('separate')">分离音视频</el-button>
       <el-button :icon="IconScissors" text :disabled="!outputFile || generating || deleting || uploading || actions?.processing" @click.stop="actions?.open('trim')">截取片段</el-button>
       <el-button :icon="IconMovie" text :loading="actions?.creatingAnalysis" :disabled="!outputFile || generating || deleting || uploading || actions?.processing || actions?.creatingAnalysis" @click.stop="actions?.createFrameAnalysis()">逐帧拉片</el-button>
+      <shotContinuation :player="player" :disabled="generating || deleting || uploading || actions?.processing" />
       <mediaHistory ref="history" mediaType="video" :current="outputFile" :versions="entries" :disabled="generating || deleting || uploading" @selectVersion="acceptVersion" />
       <el-button :icon="IconTransfer" :loading="uploading" :disabled="generating || deleting" text title="替换视频" aria-label="替换视频" @click.stop="fileInput?.click()">替换视频</el-button>
       <input ref="fileInput" type="file" accept="video/*" hidden aria-label="选择替换视频" :disabled="generating || deleting || uploading" @change="replaceOutput" />
@@ -50,9 +51,14 @@
           v-model="refList"
           @preview="setReferencePreview"
           @remove="removeReference" />
-        <div v-if="frameMode" class="referenceHint">
-          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : "图片引用按顺序作为首帧、尾帧" }}
+        <div v-if="firstFrameMode" class="referenceHint">
+          {{ selectedMode === "singleImage" ? "图片引用作为本镜头首帧" : selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : "图片引用按顺序作为首帧、尾帧" }}
         </div>
+        <div v-if="data.framePlan" class="referenceHint" role="status">
+          {{ data.framePlan.source === "manual" ? "手动选择" : "AI 判断" }} · {{ VIDEO_FRAME_LABELS[data.framePlan.strategy] }}：{{ data.framePlan.reason }}
+          <span v-if="data.framePlan.newImageCount !== undefined">（计划新增 {{ data.framePlan.newImageCount }} 张图片）</span>
+        </div>
+        <div v-else-if="data.framePlanPending" class="referenceHint" role="status">待 AI 重新判断首尾帧方案，请在对话中让 AI 规划此片段。</div>
         <div class="configHeader">
           <agentEditButton :nodeId="id" :disabled="generating || deleting" />
           <el-button
@@ -74,6 +80,8 @@
             v-model:mode="data.mode"
             v-model:generateAudio="data.generateAudio"
             v-model:other="data.other"
+            v-model:framePlan="data.framePlan"
+            v-model:framePlanPending="data.framePlanPending"
             :ratios="ratioOptions"
             :model="selectedModel"
             :disabled="generating || deleting || !selectedModel" />
@@ -104,12 +112,21 @@
             <el-button
               class="sendButton"
               :icon="generating ? IconPlayerStop : IconArrowUp"
-              :disabled="deleting || uploading || (!generating && (!generationPrompt || !selectedModel))"
-              :title="generating ? '停止生成' : '生成视频'"
-              :aria-label="generating ? '停止生成' : '生成视频'"
-              @click="generating ? generationController?.abort() : startGeneration().catch((error) => showNodeError(error, '视频生成失败'))" />
+              :disabled="deleting || uploading || (!generating && (!generationPrompt || !selectedModel || !!framePlanError))"
+              :title="generateTitle"
+              :aria-label="generateTitle"
+              @click="generating ? generationController?.abort() : startGeneration({}).catch((error) => showNodeError(error, '视频生成失败', { nodeId: id }))" />
           </div>
         </div>
+        <div v-if="generationError" class="generationFailure" role="alert">
+          <span class="generationFailureText">上次生成失败：{{ generationErrorHint }}</span>
+          <details class="generationFailureDetails">
+            <summary>技术详情</summary>
+            <pre class="generationFailureRaw">{{ generationErrorRaw }}</pre>
+          </details>
+        </div>
+        <div v-if="!generating && generationWarning" class="generateHint" role="status">{{ generationWarning }}</div>
+        <div v-if="!generating && generateBlockedReason" class="generateHint" role="status">{{ generateBlockedReason }}</div>
       </el-card>
     </template>
   </nodeSkeleton>
@@ -118,11 +135,13 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
-import { ElButton, ElCard, ElSelect, ElOption, ElOptionGroup, ElSwitch, ElLoading, ElDropdown, ElDropdownMenu, ElDropdownItem, ElTooltip } from "element-plus";
+import { useVueFlow } from "@vue-flow/core";
+import { ElButton, ElCard, ElSelect, ElOption, ElOptionGroup, ElSwitch, ElLoading, ElDropdown, ElDropdownMenu, ElDropdownItem } from "element-plus";
 import { IconCameraAi, IconSparkles, IconArrowUp, IconPlayerStop, IconTransfer, IconMusic, IconLayersSubtract, IconScissors, IconMovie, IconPhotoScan, IconPlayerSkipBack, IconPlayerSkipForward, IconChevronDown } from "@tabler/icons-vue";
-import { captureProvenance, nodeSkeleton, nodeTools, normalizeModelValue, useNode, useNodeInputs, useNodeVersions, z, reportMediaTaskResult, type NodeMediaModel, type NodeVideoRequest, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
+import { submitWithProvenance, nodeSkeleton, nodeTools, normalizeModelValue, requireActiveMediaVersion, useNode, useNodeInputs, useNodeVersions, z, reportMediaTaskResult, type NodeMediaModel, type NodeVideoRequest, type NodeHandle, type NodeMediaCallContext, type NodeMediaAdjustment } from "@easyvideogen/nodes-scaffold/runtime";
 import { groupNodeModels } from "@easyvideogen/node-shared/groupNodeModels";
 import { dismissNodeError, showNodeError } from "@easyvideogen/node-shared/showNodeError";
+import { describeNodeError } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import { useNodeGeneration } from "@easyvideogen/node-shared/useNodeGeneration";
 import { useNodeReferences } from "@easyvideogen/node-shared/useNodeReferences";
 import { useModelForm } from "@easyvideogen/node-shared/useModelForm";
@@ -131,12 +150,16 @@ import agentEditButton from "@easyvideogen/node-shared/agentEditButton";
 import promptInput from "@easyvideogen/node-shared/promptInput";
 import videoPlayer from "@easyvideogen/node-video/videoPlayer";
 import videoActions from "@easyvideogen/node-video/videoActions";
+import shotContinuation from "@easyvideogen/node-video/shotContinuation";
 import referenceItem from "@easyvideogen/node-shared/referenceItem";
 import mediaHistory from "@easyvideogen/node-shared/mediaHistory";
 import mediaPrice from "@easyvideogen/node-shared/mediaPrice";
 import staleProvenanceBadge from "@easyvideogen/node-shared/staleProvenanceBadge";
 import { useProvenanceStatus } from "@easyvideogen/node-shared/useProvenanceStatus";
 import generationSettings from "./components/generationSettings.vue";
+import { VIDEO_FRAME_LABELS, videoFramePlanSchema, mergeVideoFramePlan, readVideoFramePlan, supportsVideoFrameStrategy, validateVideoFrameRequest, type VideoFramePlan } from "@easyvideogen/node-shared/videoSettings";
+import { storyboardShotIdFromIncomingEdges, videoVersionShotId } from "@easyvideogen/node-shared/shotAttribution";
+import { firstFramePlan, firstFrameReferences, referenceKey } from "./firstFrame";
 
 defineOptions({
   inheritAttrs: false,
@@ -150,10 +173,11 @@ const vLoading = ElLoading.directive;
 const { id, node, nodeProps, nodeEvent, outputs, files, ai, updateNodeInternals } = useNode({
   label: "视频生成",
 });
-const { entries, candidateEntry, applyVersion, acceptVersion } = useNodeVersions(outputs, "video", "VIDEO");
-const { getTargetSources, waitForTargetInputs } = useNodeInputs();
+const { entries, candidateEntry, findDuplicateVersion, applyVersion, acceptVersion } = useNodeVersions(outputs, "video", "VIDEO");
+const { getTargetSources, getTargetValues, waitForTargetInputs } = useNodeInputs();
+const flow = useVueFlow();
 type PromptModel = NonNullable<InstanceType<typeof promptInput>["$props"]["modelValue"]>;
-const data = computed(() => node.data as { prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; generateAudio: boolean; other: Record<string, unknown>; alwaysIncludeUpstream?: boolean; configCollapsed?: boolean });
+const data = computed(() => node.data as { prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; generateAudio: boolean; other: Record<string, unknown>; alwaysIncludeUpstream?: boolean; configCollapsed?: boolean; framePlan?: VideoFramePlan; framePlanPending?: boolean });
 // ACT: 默认折叠，避免 agent 自动落点的卡片过重。
 const configCollapsed = computed(() => data.value.configCollapsed !== false);
 function toggleConfig() {
@@ -171,7 +195,8 @@ data.value.alwaysIncludeUpstream ??= false;
 const { refList, referenceMentions, materialMentions, selectMaterialReference, selectAssetReference, setReferencePreview, removeReference } = useNodeReferences();
 const { staleInputs, hasStaleInputs } = useProvenanceStatus(files);
 const models = shallowRef<NodeMediaModel[]>([]);
-const modelsLoading = ref(false);
+// ACT: 首帧也按“正在读取模型”解释，避免未配置模型与尚未加载完成被混为一谈。
+const modelsLoading = ref(true);
 const uploading = ref(false);
 const fileInput = ref<HTMLInputElement>();
 const history = ref<InstanceType<typeof mediaHistory>>();
@@ -182,10 +207,42 @@ const actions = ref<InstanceType<typeof videoActions>>();
 const videoWidth = ref(0);
 let generationController: AbortController | undefined;
 const generationState = useNodeGeneration(outputs, () => generationController?.abort());
-const { generating } = generationState;
+const { generating, warning: generationWarning } = generationState;
 let generation: Promise<void> | undefined;
 let modelsRequest: Promise<void> | undefined;
 const selectedModel = computed(() => models.value.find((item) => JSON.stringify([item.providerId, item.modelId]) === data.value.model));
+// ACT: 失败原因随节点数据持久化，刷新后仍能显示任务终态错误，不再只靠一次性通知。
+const failureState = computed(() => node.data as typeof node.data & { generationError?: string; generationErrorTaskId?: string });
+const generationError = computed(() => failureState.value.generationError ?? "");
+// ACT: 刷新后的失败横幅也显示分类后的原始原因，不再重复供应商兜底建议。
+// ACT: 横幅只写清「发生了什么 + 下一步」；原始异常只折叠进技术详情。
+const generationErrorAdvice = computed(() => generationError.value ? describeNodeError(generationError.value) : undefined);
+const generationErrorHint = computed(() => generationErrorAdvice.value?.hint ?? "");
+const generationErrorRaw = computed(() => generationErrorAdvice.value?.reason ?? generationError.value);
+function setGenerationError(message: string, taskId?: string) {
+  const record = failureState.value;
+  if (!message) {
+    delete record.generationError;
+    delete record.generationErrorTaskId;
+    return;
+  }
+  record.generationError = message;
+  if (taskId) record.generationErrorTaskId = taskId;
+  else delete record.generationErrorTaskId;
+}
+// ACT: 按钮禁用原因要在节点内可见，并把同一原因作为 title/aria-label；不能只在下拉里才能发现。
+const generateBlockedReason = computed(() => {
+  if (generating.value) return "";
+  if (deleting.value) return "节点正在删除，暂时不能生成";
+  if (uploading.value) return "正在替换视频，完成后再生成";
+  if (modelsLoading.value) return "正在读取可用的视频模型";
+  if (!models.value.length) return "未配置可用的视频模型，请先在设置中添加视频供应商与视频模型";
+  if (!selectedModel.value) return "请选择视频模型后再生成";
+  if (framePlanError.value) return framePlanError.value;
+  if (!generationPrompt.value) return "请输入提示词后再生成";
+  return "";
+});
+const generateTitle = computed(() => generating.value ? "停止生成" : generateBlockedReason.value || "生成视频");
 const ratioOptions = computed(() => selectedModel.value?.ratios ?? []);
 useModelForm(data, selectedModel);
 // ACT: 节点 data.mode 必须是 JSON 字符串（枚举也是 "singleImage" 而不是裸 singleImage）；
@@ -212,6 +269,11 @@ const selectedMode = computed(() => {
   return selectedModel.value?.mode?.find((item) => JSON.stringify(item) === JSON.stringify(stored)) as NodeVideoRequest["mode"];
 });
 const frameMode = computed(() => ["startEndRequired", "endFrameOptional", "startFrameOptional"].includes(String(selectedMode.value)));
+const firstFrameMode = computed(() => selectedMode.value === "singleImage" || frameMode.value);
+// ACT: 参数被识别为首尾帧时，顺序说明和模式都在折叠配置里；挂上图片后自动展开一次，别让用户以为没有这个能力。
+watch([() => refList.value.length, frameMode], ([count, isFrameMode]) => {
+  if (count > 0 && isFrameMode && configCollapsed.value) data.value.configCollapsed = false;
+});
 const mediaCounts = computed(() => ({
   image: refList.value.filter((item) => item.dataType === "IMAGE").length,
   video: refList.value.filter((item) => item.dataType === "VIDEO").length,
@@ -221,7 +283,8 @@ const matchingModes = computed(() => getMatchingModes(selectedModel.value));
 
 function getMatchingModes(choice?: NodeMediaModel) {
   // ACT: 与 Agent 提交共用 mode×素材规则，避免手工节点和工具各维护一套不一致逻辑。
-  return (choice?.mode ?? []).filter(mode => mediaModeMatches(mode, mediaCounts.value));
+  return (choice?.mode ?? []).filter(mode => mediaModeMatches(mode, mediaCounts.value)
+    && (!data.value.framePlan || supportsVideoFrameStrategy(data.value.framePlan.strategy, [mode])));
 }
 
 function getDurations(choice: NodeMediaModel) {
@@ -269,7 +332,9 @@ watch([selectedModel, () => data.value.duration], ([choice]) => {
   if (!resolutions.includes(data.value.resolution)) data.value.resolution = getDefaultResolution(choice, data.value.duration) ?? "";
   const ratios = ratioOptions.value;
   if (!ratios.includes(data.value.ratio)) data.value.ratio = ratios.includes("16:9") ? "16:9" : ratios[0] ?? "";
-  if (choice.audio !== "optional") data.value.generateAudio = choice.audio === true;
+  // ACT: 未声明音频（undefined）不能折叠成无声；请求层按未知处理，不猜、不剥。
+  if (choice.audio === true) data.value.generateAudio = true;
+  else if (choice.audio === false) data.value.generateAudio = false;
 }, { flush: "sync" });
 const modelGroups = computed(() => groupNodeModels(models.value));
 // ACT: 分镜正文末尾的结构化 JSON 与前面散文同源；编译层整段剥离后再注入，
@@ -296,6 +361,12 @@ function getGenerationPrompt(prompt: string, references = refList.value) {
 }
 const generationPrompt = computed(() => getGenerationPrompt(data.value.prompt));
 const generationInput = computed(() => getGenerationInput(data.value.prompt));
+const framePlanError = computed(() => {
+  if (data.value.framePlanPending) return "请先让 AI 为此片段重新判断首尾帧方案，或手动选择策略。";
+  if (!generationInput.value || !data.value.framePlan) return "";
+  try { validateVideoFrameRequest(generationInput.value); return ""; }
+  catch (error) { return error instanceof Error ? error.message : String(error); }
+});
 
 function getGenerationInput(prompt: string): Omit<NodeVideoRequest, "directory"> | undefined {
   const choice = selectedModel.value;
@@ -319,13 +390,21 @@ function getGenerationInput(prompt: string): Omit<NodeVideoRequest, "directory">
     }
     return { type: "text" };
   });
-  // ACT: singleImage 也是「以这一张为首帧」，但只该影响提交字段，不该影响界面上的首尾帧提示文案。
-  const firstFrameMode = computed(() => ["singleImage", "startEndRequired", "endFrameOptional", "startFrameOptional"].includes(String(selectedMode.value)));
+  // 单图模式也必须通过独立的 firstFrame 字段提交。
   const firstFrame = firstFrameMode.value && (selectedMode.value !== "startFrameOptional" || images.length > 1) ? images[0] : undefined;
   const lastFrame = frameMode.value ? images[selectedMode.value === "startFrameOptional" && images.length === 1 ? 0 : 1] : undefined;
   return {
-    // ACT: 账本按分镜聚合，节点若有分镜血缘就把 shotId 带进提交请求；无血缘仍按 unassigned 记账。
-    shotId: node.data.lineage?.shotId,
+    // ACT: 账本与“上一镜已采用视频”核对都按 shotId 聚合：先认节点/来源上的唯一镜头，再认唯一入边分镜；
+    // 仍无法证明时按 unassigned 记账。
+    shotId: videoVersionShotId(
+      { id, type: node.type, data: node.data },
+      { params: { mode: selectedMode.value }, referenceOrder: references.map(referenceKey) },
+      nodeId => flow.findNode(nodeId),
+      storyboardShotIdFromIncomingEdges(id, flow.getEdges.value, nodeId => flow.findNode(nodeId)),
+    ),
+    // ACT: 服务端必须知道当前目标节点，才能读取同源分镜正文并把生成结果与输入连线保持一致。
+    targetNodeId: id,
+    upstreamText: "auto",
     providerId: choice.providerId,
     modelId: choice.modelId,
     prompt: getGenerationPrompt(prompt, references),
@@ -339,6 +418,7 @@ function getGenerationInput(prompt: string): Omit<NodeVideoRequest, "directory">
     images: firstFrameMode.value ? undefined : images,
     firstFrame,
     lastFrame,
+    framePlan: data.value.framePlan,
     videos,
     audios,
     referenceOrder: referenceOrder.map(reference => firstFrameMode.value && reference.type === "image"
@@ -371,13 +451,6 @@ async function refreshProviderModels(event: Event) {
   } catch (error) {
     if (!disposed) showNodeError(error, "模型读取失败");
   }
-}
-
-async function snapshotProvenance() {
-  const captured = await captureProvenance(getTargetSources(id, "in"), files.getWorkspaceFiles())
-    .catch(error => { console.warn("记录输入哈希失败：", error); return undefined; });
-  node.data.provenance = captured?.provenance;
-  return captured;
 }
 
 async function replaceOutput(event: Event) {
@@ -425,7 +498,7 @@ function loadModels() {
   return modelsRequest;
 }
 
-async function startGeneration() {
+async function startGeneration(context: NodeMediaCallContext = {}) {
   if (generating.value) throw new Error("视频正在生成，请等待完成");
   if (uploading.value) throw new Error("视频正在替换，请等待完成");
   if (deleting.value) throw new Error("节点正在删除");
@@ -444,6 +517,8 @@ async function startGeneration() {
   }) : data.value.prompt;
   const input = getGenerationInput(prompt);
   if (!choice || !input) throw new Error("请先选择视频模型");
+  if (framePlanError.value) throw new Error(framePlanError.value);
+  validateVideoFrameRequest(input);
   if (!input.prompt) throw new Error("请输入生成提示词");
   if (refList.value.some(item => item.value === undefined)) throw new Error("引用节点暂无内容，请先补充引用内容");
   if (refList.value.some(item => typeof item.value === "string" && !item.value.trim())) throw new Error("文本节点内容为空，请先写入文本或断开该连线后再生成");
@@ -453,37 +528,62 @@ async function startGeneration() {
   }
   if (choice.mode?.length && !matchingModes.value.length) throw new Error("当前模型没有适合这些参考素材的生成模式，请更换模型或调整引用");
   const workspace = files.getWorkspaceFiles();
+  // ACT: 本次提交实际消费的引用顺序随产物版本固定，生成期间换线后重生成仍指向同一批素材。
+  const submittedReferenceOrder = refList.value.map(referenceKey);
+  const submittedModel = data.value.model;
+  // ACT: 新的尝试开始后先清掉上次失败横幅；中止或成功都不会留下过期原因。
+  setGenerationError("");
   const controller = new AbortController();
   generationController = controller;
   // ACT: 工具立即返回，任务由节点持有，停止或卸载时取消。
-  generation = generationState.run(() => workspace
-    .list()
-    .then(({ directory }) => {
-      controller.signal.throwIfAborted();
-      return ai.generateVideo({ ...input, directory }, controller.signal);
-    })
-    .then(async ([result]) => {
+  generation = generationState.run(() => submitWithProvenance(getTargetSources(id, "in"), workspace, async () => {
+    const { directory } = await workspace.list();
+    controller.signal.throwIfAborted();
+    return ai.generateVideo({ ...input, directory }, context, controller.signal);
+  })
+    .then(async ({ captured, result: [result] }) => {
       controller.signal.throwIfAborted();
       if (!result) throw new Error("供应商未返回视频");
-      generationState.setWarning((result as { warning?: string }).warning);
-      const captured = await snapshotProvenance();
+      const delivered = result as typeof result & { warning?: string; request?: Record<string, unknown>; adjustments?: NodeMediaAdjustment[]; requestedDurationSeconds?: number; sourceDurationSeconds?: number; durationSeconds?: number };
+      generationState.setWarning([delivered.warning, delivered.adjustments?.map(item => item.message).join("；")].filter(Boolean).join("；") || undefined);
       // ACT: 手动节点版本也要记录授权请求时长与真实源时长，否则时间轴只能回去猜或重新探测。
-      const delivered = result as typeof result & { requestedDurationSeconds?: number; sourceDurationSeconds?: number; durationSeconds?: number };
-      const requestedDurationSeconds = delivered.requestedDurationSeconds ?? input.duration;
+      const finalRequest = delivered.request;
+      if (finalRequest) {
+        if (typeof finalRequest.duration === "number") data.value.duration = finalRequest.duration;
+        if (typeof finalRequest.resolution === "string") data.value.resolution = finalRequest.resolution;
+        if (typeof finalRequest.ratio === "string") data.value.ratio = finalRequest.ratio;
+        if (typeof finalRequest.generateAudio === "boolean") data.value.generateAudio = finalRequest.generateAudio;
+        if (finalRequest.mode !== undefined) data.value.mode = storedMode(finalRequest.mode);
+        if (finalRequest.other && typeof finalRequest.other === "object" && !Array.isArray(finalRequest.other)) data.value.other = finalRequest.other as Record<string, unknown>;
+      }
+      const requestedDurationSeconds = delivered.requestedDurationSeconds ?? (typeof finalRequest?.duration === "number" ? finalRequest.duration : input.duration);
       const sourceDurationSeconds = delivered.sourceDurationSeconds ?? delivered.durationSeconds;
       const params = {
         ...input,
+        ...(finalRequest ?? {}),
+        ...(result.taskId ? { taskId: result.taskId } : {}),
+        ...(result.sha256 ? { contentHash: result.sha256 } : {}),
         ...(requestedDurationSeconds !== undefined ? { requestedDurationSeconds } : {}),
         ...(sourceDurationSeconds !== undefined ? { sourceDurationSeconds } : {}),
       };
+      const provenance = input.shotId ? { ...(captured?.provenance ?? { inputs: [] }), shotId: input.shotId } : captured?.provenance;
       applyVersion({ url: result.path, mimeType: result.mimeType }, "generate", "active", {
-        prompt: input.prompt, model: data.value.model, params, ...captured,
+        prompt: input.prompt, model: submittedModel, params, referenceOrder: submittedReferenceOrder,
+        ...(captured ? { inputsHash: captured.inputsHash } : {}),
+        ...(provenance ? { provenance } : {}),
       });
+      setGenerationError("");
       dismissNodeError("视频生成失败");
       await reportMediaTaskResult(result).catch(error => console.warn("视频结果通知失败", error));
     }))
     .catch((error) => {
-      if (!deleting.value && !disposed) showNodeError(error, "视频生成失败");
+      if (!deleting.value && !disposed) {
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          const taskId = typeof (error as { taskId?: unknown })?.taskId === "string" ? (error as { taskId: string }).taskId : undefined;
+          setGenerationError(generationState.error.value || "视频生成失败", taskId);
+        }
+        showNodeError(error, "视频生成失败", { nodeId: id });
+      }
     })
     .finally(() => {
       generationController = undefined;
@@ -518,21 +618,24 @@ async function resizeVideo(event: Event) {
   updateNodeInternals();
 }
 
-function getConfig() {
+function getConfig(availableModels: NodeMediaModel[] = models.value) {
+  const choice = availableModels.find(item => JSON.stringify([item.providerId, item.modelId]) === data.value.model);
   return {
     config: {
-      providerId: selectedModel.value?.providerId ?? "",
-      modelId: selectedModel.value?.modelId ?? "",
+      providerId: choice?.providerId ?? "",
+      modelId: choice?.modelId ?? "",
       duration: data.value.duration,
       resolution: data.value.resolution,
       ratio: data.value.ratio,
       mode: selectedMode.value,
       generateAudio: data.value.generateAudio,
       other: data.value.other,
+      framePlan: data.value.framePlan,
+      framePlanPending: data.value.framePlanPending,
     },
-    models: models.value,
-    ratios: ratioOptions.value,
-    matchingModes: matchingModes.value,
+    models: availableModels,
+    ratios: choice?.ratios ?? [],
+    matchingModes: getMatchingModes(choice),
   };
 }
 
@@ -542,9 +645,9 @@ nodeTools.register({
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
-    await loadModels();
+    const available = (await ai.getMediaModels()).filter(item => item.type === "video");
     signal?.throwIfAborted();
-    return getConfig();
+    return getConfig(available);
   },
 });
 
@@ -590,6 +693,61 @@ nodeTools.register({
 });
 
 nodeTools.register({
+  name: "setFramePlan",
+  description: "保存本视频片段的 AI 首尾帧方案与理由，不启动生成。strategy 为 none/first/firstLast；已有用户手动方案时保留并返回该方案。先按实际片段起止约束与真实模型能力判断，优先复用合适素材；返回方案用于生成请求的 framePlan，不能据此宣称实际 mode/图片已经配置完成。",
+  parameters: videoFramePlanSchema.omit({ source: true }),
+  execute(args) {
+    if (generating.value || deleting.value) throw new Error("节点正在生成或删除，请稍后修改方案");
+    data.value.framePlan = mergeVideoFramePlan(data.value.framePlan, { ...args, source: "auto" });
+    data.value.framePlanPending = false;
+    return { framePlan: data.value.framePlan };
+  },
+});
+
+nodeTools.register({
+  name: "setFirstFrame",
+  description: "将画布图片节点设为本镜头首帧，切换到模型支持的首帧模式；保留已设置的尾帧和文本输入，移除其他媒体输入连线，不启动生成",
+  parameters: z.strictObject({ imageNodeId: z.string().min(1) }),
+  async execute({ imageNodeId }, { signal }) {
+    await loadModels();
+    signal?.throwIfAborted();
+    if (disposed || generating.value || deleting.value || uploading.value) throw new Error("镜头正在处理，请稍后设置首帧");
+    if (!selectedModel.value) throw new Error("请先为下一镜头选择视频模型");
+    const imageNode = flow.findNode(imageNodeId);
+    if (imageNode?.data.outputs?.image?.dataType !== "IMAGE") throw new Error("首帧图片已失效，请重新截取");
+    const references = getTargetValues(id, "in");
+    const previousOrder = (node.data as { referenceOrder?: Record<string, string[]> }).referenceOrder;
+    const { mode, keepKeys } = firstFrameReferences(references, previousOrder?.in, selectedModel.value.mode ?? [], selectedMode.value);
+    const keep = new Set(keepKeys);
+    const removed = flow.getEdges.value.filter(edge => edge.target === id && edge.targetHandle === "in"
+      && edge.data?.kind !== "derived" && !keep.has(referenceKey({ source: edge.source, sourceHandle: edge.sourceHandle ?? "" })));
+    const previousMode = data.value.mode;
+    const edgeId = crypto.randomUUID();
+    try {
+      flow.removeEdges(removed);
+      flow.addEdges({ id: edgeId, source: imageNodeId, sourceHandle: "image", target: id, targetHandle: "in" });
+      (node.data as { referenceOrder?: Record<string, string[]> }).referenceOrder = {
+        ...previousOrder,
+        in: [referenceKey({ source: imageNodeId, sourceHandle: "image" }), ...keepKeys],
+      };
+      // 先等待引用事件更新，再写模式，避免被基于旧引用数量的同步 watcher 覆盖。
+      await nextTick();
+      signal?.throwIfAborted();
+      if (disposed || flow.findNode(id) !== node) throw new Error("镜头已关闭，请重新设置");
+      data.value.mode = JSON.stringify(mode);
+    } catch (error) {
+      flow.removeEdges([edgeId]);
+      flow.addEdges(removed);
+      (node.data as { referenceOrder?: Record<string, string[]> }).referenceOrder = previousOrder;
+      await nextTick();
+      data.value.mode = previousMode;
+      throw error;
+    }
+    return { mode, imageNodeId };
+  },
+});
+
+nodeTools.register({
   name: "setPrompt",
   description: "修改此节点的视频生成提示词，支持 {{ref 1}} 等参考标记；只修改提示词，不启动生成",
   parameters: z.strictObject({ prompt: z.string().describe("视频生成提示词，支持 {{ref 1}} 参考标记。文生视频写全场景（具体名词清单）+光线（光源+冷暖倾向）+需要的标识/文字/型号；图生视频只写首帧没有的变化与运动，不复述首帧已有细节；每镜一种运镜一个核心动作并写落幅；情绪转可见动作；环境动态单独一句；模型出声时写【声音】：对白/环境声/音效") }),
@@ -625,6 +783,8 @@ nodeTools.register({
   }),
   execute({ url, mimeType, prompt: value, model, params, inputsHash, referenceOrder, provenance, lineage }) {
     if (deleting.value) throw new Error("节点正在删除，请稍后写回产物");
+    const duplicate = findDuplicateVersion({ url, mimeType }, params);
+    if (duplicate) return { version: duplicate.version, prompt: duplicate.prompt ?? value, duplicate: true };
     // ACT: 模型值只接受 provider/model 或 [provider,model] JSON；非法值保留当前配置并报错，不写入无法识别的字符串。
     const normalizedModel = normalizeModelValue(model, params);
     if (model && !normalizedModel) throw new Error(`无法识别的模型值「${model}」；已保留当前配置，请使用 provider/model 或 [provider,model] 形式`);
@@ -645,13 +805,18 @@ nodeTools.register({
       if (typeof params.generateAudio === "boolean") data.value.generateAudio = params.generateAudio;
       if (params.mode !== undefined) data.value.mode = storedMode(params.mode);
       if (params.other && typeof params.other === "object" && !Array.isArray(params.other)) data.value.other = params.other as Record<string, unknown>;
+      const plan = readVideoFramePlan(params.framePlan);
+      if (plan) {
+        data.value.framePlan = mergeVideoFramePlan(data.value.framePlan, plan);
+        data.value.framePlanPending = false;
+      }
     }
     if (lineage) node.data.lineage = lineage;
     const entry = applyVersion({ url, mimeType }, "generate", "active", {
       prompt: value, model: model ?? data.value.model, params, inputsHash, provenance,
       ...(referenceOrder?.length ? { referenceOrder } : {}),
     });
-    return { version: entry.version, prompt: entry.prompt };
+    return { version: entry.version, prompt: entry.prompt, duplicate: entry.duplicate === true };
   },
 });
 
@@ -659,17 +824,59 @@ nodeTools.register({
   name: "generateVideo",
   description: "启动此节点的视频生成并等待真实终态（数分钟，取决于时长与分辨率）；成功返回 versions 与 outputs 供核对，失败抛出供应商原因。生成期间不要轮询状态，也不要重复调用；需要中止时用 cancelGeneration。手动节点直接生成不经过 ShotIR 提交门禁；Agent 生产视频应使用带 shotPlan 的 generateVideo，不得声称本节点已通过该门禁",
   parameters: z.strictObject({}),
-  async execute(_args, { signal }) {
-    signal?.throwIfAborted();
-    await startGeneration();
-    const state = await generationState.settle(generation, signal);
+  async execute(_args, context) {
+    context.signal?.throwIfAborted();
+    await startGeneration(context);
+    const state = await generationState.settle(generation, context.signal);
     if (state.status === "failed") throw new Error(state.error || "视频生成失败");
-    return state;
+    const output = state.outputs?.video;
+    const url = output && typeof output === "object" && "value" in output && output.value && typeof output.value === "object" && "url" in output.value
+      ? output.value.url : undefined;
+    if (typeof url !== "string" || !url) throw new Error("视频生成成功但节点没有输出产物");
+    // ACT: 生成成功必须以当前节点 data 上的采用版本为准，不能只凭 outputs 回报完成。
+    const active = requireActiveMediaVersion(node.data, url);
+    return { ...state, versions: node.data.versions, version: active.version };
   },
 });
 </script>
 
 <style scoped lang="scss">
+.generationFailure {
+  margin-top: 10px;
+  padding: 6px 8px;
+  max-height: 96px;
+  overflow: auto;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-radius: var(--ui-radius);
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+
+  .generationFailureDetails {
+    margin-top: 4px;
+
+    summary { cursor: pointer; }
+  }
+
+  .generationFailureRaw {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--el-text-color-secondary);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+  }
+}
+
+.generateHint {
+  margin-top: 8px;
+  color: var(--el-color-warning);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .videoContent {
   .nodeSkeleton.resized & {
     height: 100%;

@@ -4,7 +4,8 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { connectMcpServer, getMcpError, mcpServerSchema } from "@easyvideogen/mcp/client";
 import type { McpServerConfig, SavedMcpServer } from "@easyvideogen/mcp/client";
 import conf from "@/utils/conf";
-import { removeMcpBundle } from "@/utils/mcp/dxt";
+// ACT: 包删除走 bundleFiles 叶模块，servers 不再静态导入 dxt。
+import { removeMcpBundle } from "@/utils/mcp/bundleFiles";
 import { t, translateMessage } from "@/lib/i18n";
 
 export { mcpServerSchema };

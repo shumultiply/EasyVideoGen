@@ -19,13 +19,16 @@ export default Router().post("/", validateFields(inputSchema.shape), async (req,
   const cwd = input.toolSessionId
     ? u.singleAgent.getBrowserScope(input.toolSessionId, input.sessionId)
     : await u.workspace.resolveWorkspace(req, input.directory!);
+  const runtime = u.browser.browserRuntime;
+  // ACT: 接管/恢复与普通输入一样先做会话校验：会话必须存在且属于当前工作区/临时对话，跨目录请求直接 404。
+  if (!runtime.getSession(cwd, input.sessionId)) throw Object.assign(new Error("浏览器会话不存在或已关闭"), { status: 404 });
   const controller = new AbortController();
   const close = () => controller.abort();
   res.once("close", close);
   req.once("aborted", close);
   req.socket.once("close", close);
   try {
-    const state = await u.browser.browserRuntime.input(cwd, input.sessionId, input.tabId, input.input, controller.signal);
+    const state = await runtime.input(cwd, input.sessionId, input.tabId, input.input, controller.signal);
     if (!res.destroyed) res.json(success(state));
   } finally {
     res.off("close", close);

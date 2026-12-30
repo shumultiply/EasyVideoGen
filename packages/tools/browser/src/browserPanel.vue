@@ -3,9 +3,19 @@
       <header class="browserHeader">
         <icon-browser :size="14" aria-hidden="true" />
         <span class="browserTitle" :title="session?.url || session?.title">{{ browserAddress || session?.title || "网页浏览器" }}</span>
-        <el-button text size="small" :disabled="!frame" @click="expanded = true"><icon-maximize :size="12" aria-hidden="true" /><span>放大</span></el-button>
+        <el-button v-if="!embedded" text size="small" :disabled="!frame" @click="expanded = true"><icon-maximize :size="12" aria-hidden="true" /><span>放大</span></el-button>
       </header>
-    <teleport :to="dialogScreenTarget || 'body'" :disabled="!expanded || !dialogScreenTarget">
+    <!-- ACT: 消息内嵌只呈现浏览器画面与状态事实，不绑定指针/键盘输入；交互留在独立浏览器视图。 -->
+    <div v-if="embedded" class="browserPanelScreen embeddedScreen" :aria-busy="status === 'connecting' || status === 'waiting'">
+      <img v-if="frame" class="browserFrame" :src="frame" :alt="session?.title ? `${session.title}的浏览器画面` : '浏览器实时画面'" draggable="false" @error="frameError" />
+      <div v-if="status !== 'live' && !(status === 'paused' && frame)" class="browserNotice" role="status" aria-live="polite">
+        <icon-loader-2 v-if="status === 'connecting' || status === 'waiting'" class="is-loading" :size="22" aria-hidden="true" />
+        <icon-alert-circle v-else-if="status === 'error'" :size="22" aria-hidden="true" />
+        <icon-browser v-else :size="22" aria-hidden="true" />
+        <span>{{ connectionMessage || statusLabel }}</span>
+      </div>
+    </div>
+    <teleport v-else :to="dialogScreenTarget || 'body'" :disabled="!expanded || !dialogScreenTarget">
       <div class="browserPanelScreen" :class="{ expandedScreen: expanded }" :aria-busy="status === 'connecting' || status === 'waiting'" @pointerdown="capturePointer" @mousedown.prevent="downScreen" @pointermove="moveScreen" @pointerup="upScreen" @mouseup="upScreen" @pointercancel="resetInput" @lostpointercapture="lostPointer" @pointerleave="leaveScreen" @click.prevent @auxclick.prevent @contextmenu.prevent @wheel.prevent="wheelScreen">
         <img v-if="frame" ref="frameImage" class="browserFrame" :src="frame" :alt="session?.title ? `${session.title}的浏览器画面` : '浏览器实时画面'" draggable="false" @error="frameError" />
         <div v-if="status !== 'live' && !(status === 'paused' && frame)" class="browserNotice" role="status" aria-live="polite">
@@ -17,12 +27,30 @@
         <textarea ref="keyboardInput" class="browserKeyboardInput" aria-label="输入到网页" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="!canInteract" @keydown="keyScreen" @keyup="keyScreen" @blur="resetInput" @input="textScreen" @compositionstart="composing = true" @compositionend="commitComposition" />
       </div>
     </teleport>
+    <!-- ACT: 当前域与立即接管入口常驻；接管只撤销本工具票据，页面、焦点与表单保持。 -->
+    <div v-if="!embedded" class="browserTakeoverBar" role="group" aria-label="授权与接管" :data-browser-pending-input="pendingInputCount" :data-browser-offline="offline">
+      <span class="browserOrigin" :title="browserAddress || session?.url">{{ originLabel }}</span>
+      <span class="browserOperator" :class="{ humanOperator: operator === 'human' }" data-browser-operator>{{ operatorLabel }}</span>
+      <el-button text size="small" data-browser-takeover :disabled="operator === 'human' || takeoverPending" :loading="takeoverPending" @click="takeOverControl">立即接管</el-button>
+      <el-button v-if="operator === 'human' || controlPaused || pausedForReconcile" text size="small" data-browser-resume :disabled="resumePending || offline" :loading="resumePending" @click="resumeControl">恢复自动</el-button>
+      <span v-if="operator === 'human' || controlPaused || pausedForReconcile || offline" class="browserLimited" role="status" data-browser-pause-reason :title="pauseReason">{{ pauseReason }}</span>
+      <a v-if="operator === 'human' && session?.url" ref="originalTabLink" class="browserOriginalTab" :href="session.url" target="_blank" rel="noopener noreferrer" data-browser-original-tab :title="originalTabTitle">回到原标签：{{ originalTabTitle }}</a>
+    </div>
+    <div v-if="session?.pendingScreenshot" class="browserTakeoverBar" role="group" aria-label="截图许可">
+      <span>Agent 请求截图（区域：{{ session.pendingScreenshot.region }}）</span>
+      <el-button text size="small" data-browser-screenshot-approve @click="approveScreenshot">允许本次</el-button>
+      <el-button text size="small" data-browser-screenshot-reject @click="rejectScreenshot">拒绝</el-button>
+    </div>
+    <img v-if="screenshotPreview" class="browserScreenshotPreview" data-browser-screenshot :src="screenshotPreview" alt="本次授权的网页截图" />
     <footer class="browserFooter">
-      <span class="browserOperation" role="status">{{ toolError ? "操作未完成" : operationLabel || "网页浏览器" }}</span>
+      <span class="browserOperation" role="status">{{ toolError || commandError ? "操作未完成" : operationLabel || "网页浏览器" }}</span>
       <span class="browserStatus" :class="{ liveStatus: status === 'live' }" role="status"><span class="statusDot" aria-hidden="true" />{{ statusLabel }}</span>
     </footer>
-    <p v-if="toolError || inputError" class="browserToolError" role="status">{{ inputError || toolError }}</p>
-    <el-dialog v-model="expanded" class="browserPanelDialog" title="浏览器画面" width="80%" alignCenter appendToBody destroyOnClose :showClose="false" :closeOnClickModal="false" :closeOnPressEscape="false" @closed="keyboardInput?.blur()">
+    <p v-if="toolError || inputError || commandError" class="browserToolError" role="status">
+      <span>{{ inputError || commandError || toolError }}</span>
+      <el-button v-if="!embedded && commandError" text size="small" data-browser-retry @click="retryCommand">重试</el-button>
+    </p>
+    <el-dialog v-if="!embedded" v-model="expanded" class="browserPanelDialog" title="浏览器画面" width="80%" alignCenter appendToBody destroyOnClose :showClose="false" :closeOnClickModal="false" :closeOnPressEscape="false" @closed="keyboardInput?.blur()">
       <template #header>
         <div class="browserHeader"><icon-browser :size="16" aria-hidden="true" /><span class="browserTitle" :title="session?.url">{{ session?.title || browserAddress || "网页浏览器" }}</span><el-button text size="small" @click="expanded = false"><icon-x :size="15" aria-hidden="true" /><span>关闭</span></el-button></div>
         <nav class="browserNavigation" aria-label="网页导航">
@@ -30,7 +58,16 @@
           <el-button text size="small" :disabled="!canNavigate || !session?.canGoForward" @click="navigateBrowser({ type: 'forward' })"><icon-arrow-right :size="14" aria-hidden="true" /><span>前进</span></el-button>
           <el-button text size="small" :disabled="!canNavigate" :loading="navigationPending" @click="navigateBrowser({ type: 'reload' })"><icon-refresh v-if="!navigationPending" :size="14" aria-hidden="true" /><span>刷新</span></el-button>
           <el-input ref="addressInput" v-model="addressDraft" class="browserAddressInput" size="small" aria-label="网页地址" placeholder="输入网址，按 Enter 访问" :disabled="!canNavigate" @blur="finishAddressEdit" @keydown.enter="navigateAddress" />
+          <!-- ACT: 标签与截图都从本地手动入口发起；截图需本人确认后才回传本次图像。 -->
+          <el-button text size="small" data-browser-new-tab :disabled="!canNavigate || sendingCommand" @click="requestNewTab"><icon-plus :size="14" aria-hidden="true" /><span>新标签</span></el-button>
+          <el-button text size="small" data-browser-switch-tab :disabled="!canNavigate || sendingCommand" @click="requestTabs"><icon-stack-2 :size="14" aria-hidden="true" /><span>标签页</span></el-button>
+          <el-button text size="small" data-browser-close-tab :disabled="!canNavigate || sendingCommand" @click="requestCloseTab"><icon-x :size="14" aria-hidden="true" /><span>关闭标签</span></el-button>
+          <el-button text size="small" data-browser-screenshot :disabled="!canControl || sendingCommand" @click="requestScreenshot"><icon-photo :size="14" aria-hidden="true" /><span>截图</span></el-button>
         </nav>
+        <!-- ACT: 标签选择器只展示后端返回的受权标签；切标签走 /api/browser/input，不再重载原页。 -->
+        <div v-if="tabListOpen && tabList.length" class="browserTabList" role="listbox" aria-label="标签页选择">
+          <el-button v-for="tab in tabList" :key="tab.tabId" text size="small" :class="{ activeTab: tab.active }" data-browser-tab :data-tab-id="tab.tabId" :title="tab.url" @click="selectBrowserTab(tab)">{{ tab.title || tab.url }}<span v-if="tab.active">（当前）</span></el-button>
+        </div>
       </template>
       <p v-if="inputError || toolError" class="browserNavigationError" role="status">{{ inputError || toolError }}</p>
       <div ref="dialogScreenTarget" />
@@ -39,34 +76,139 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { ElButton, ElDialog, ElInput } from "element-plus";
-import { IconAlertCircle, IconArrowLeft, IconArrowRight, IconBrowser, IconLoader2, IconMaximize, IconRefresh, IconX } from "@tabler/icons-vue";
+import { IconAlertCircle, IconArrowLeft, IconArrowRight, IconBrowser, IconLoader2, IconMaximize, IconPhoto, IconPlus, IconRefresh, IconStack2, IconX } from "@tabler/icons-vue";
+import { screenshotWithConsent } from "./delegationGateway";
 import "element-plus/es/components/base/style/css";
 import "element-plus/es/components/button/style/css";
 import "element-plus/es/components/dialog/style/css";
 import "element-plus/es/components/input/style/css";
 import type { ToolCall } from "@easyvideogen/tools-scaffold/runtime";
-import type { BrowserInput, BrowserSessionState, BrowserStreamEvent } from "./protocol";
+import type { BrowserInput, BrowserSessionState, BrowserStreamEvent, BrowserTabSummary } from "./protocol";
 
 type PanelSession = Pick<BrowserSessionState, "browserSessionId"> & Partial<Omit<BrowserSessionState, "browserSessionId">>;
-const props = withDefaults(defineProps<{ tools: ToolCall[]; directory?: string; toolSessionId?: string; active: boolean; live?: boolean; interactive?: boolean }>(), { interactive: true });
+const props = withDefaults(defineProps<{ tools: ToolCall[]; directory?: string; toolSessionId?: string; active: boolean; live?: boolean; interactive?: boolean; embedded?: boolean }>(), { interactive: true, embedded: false });
 type BrowserScope = { directory: string } | { toolSessionId: string };
 const browserScope = computed<BrowserScope | undefined>(() => props.toolSessionId ? { toolSessionId: props.toolSessionId } : props.directory ? { directory: props.directory } : undefined);
 const latestTool = computed(() => props.tools.at(-1));
 const session = shallowRef<PanelSession>();
 const frame = ref("");
 const expanded = ref(false);
+/** 操作者由宿主状态驱动：人工接管后两窗共享暂停；确认前只显示等待，失败保持暂停。 */
+const operator = computed<"agent" | "human">(() => session.value?.operator === "human" ? "human" : "agent");
+const takeoverPending = ref(false);
+const resumePending = ref(false);
+const controlPaused = ref(false);
+/** 宿主报告待核对（超时、断连、结果未知）：自动动作保持暂停，恢复须本人显式确认。 */
+const pausedForReconcile = computed(() => session.value?.reconcileRequired === true);
+const operatorLabel = computed(() => takeoverPending.value ? "等待宿主确认…" : operator.value === "human" ? "人工接管" : controlPaused.value || pausedForReconcile.value ? "自动动作已暂停" : "Agent 操作");
+/** 真实标签接管后显示原标签标题与暂停原因；恢复自动前保持停发。 */
+const originalTabTitle = computed(() => session.value?.title?.trim() || browserAddress.value || "原标签");
+const offline = ref(false);
+const originalTabLink = ref<HTMLAnchorElement>();
+const pauseReason = computed(() => {
+  if (offline.value) return "当前离线，自动动作已停止；恢复连接并本人确认前不会恢复任务";
+  if (operator.value === "human") return "已人工接管，自动动作已停止；请在原浏览器标签继续操作，撤销本工具票据前保持停发";
+  return "自动动作已暂停，需本人核对后恢复";
+});
+/** 本地待发输入计数（队列 + 移动/滚轮合并缓冲）；接管确认后必须归零。 */
+const pendingInputCount = ref(0);
+const originLabel = computed(() => {
+  const url = session.value?.url;
+  if (!url) return "未授权标签";
+  try {
+    const parsed = new URL(url);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.origin : "未授权标签";
+  } catch { return "未授权标签"; }
+});
+/** 立即接管：先停发本地输入，再等宿主确认；失败保持暂停且不显示已接管。 */
+async function takeOverControl() {
+  if (operator.value === "human" || takeoverPending.value) return;
+  controlPaused.value = true;
+  takeoverPending.value = true;
+  inputError.value = "";
+  commandError.value = "";
+  // 先停发并释放已按下的输入，再向宿主请求接管。
+  resetInput();
+  const current = session.value;
+  const scope = browserScope.value;
+  if (!current?.tabId || !scope) {
+    takeoverPending.value = false;
+    inputError.value = "接管未完成，已保持暂停，请重试";
+    return;
+  }
+  const target = { ...scope, sessionId: current.browserSessionId, tabId: current.tabId };
+  try {
+    const response = await fetch("/api/browser/input", { method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ ...target, input: { type: "takeover" } }) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.code !== 200 || !result.data || result.data.operator !== "human") throw new Error(result.message || "接管未完成");
+    session.value = { ...current, ...result.data };
+    controlPaused.value = true;
+    // ACT: 接管确认后停本地待发输入，并把焦点交还原标签入口；真实标签由本人在原浏览器操作，不再伪造鼠标事件。
+    resetInput();
+    pendingTabInput = undefined;
+    inputError.value = "";
+    await nextTick();
+    originalTabLink.value?.focus();
+  } catch {
+    controlPaused.value = true;
+    inputError.value = "接管未完成，已保持暂停，请重试";
+  } finally {
+    takeoverPending.value = false;
+  }
+}
+
+/** 人工核对后恢复自动：必须显式确认，成功后由宿主新代次继续派发。 */
+async function resumeControl() {
+  if (resumePending.value) return;
+  // ACT: 离线期间恢复按钮不能恢复任务；保持暂停，等连接恢复后由本人再次确认。
+  if (offline.value) {
+    controlPaused.value = true;
+    inputError.value = "当前离线，恢复自动未完成；请恢复连接后再试";
+    return;
+  }
+  const current = session.value;
+  const scope = browserScope.value;
+  if (!current?.tabId || !scope) return;
+  resumePending.value = true;
+  inputError.value = "";
+  const target = { ...scope, sessionId: current.browserSessionId, tabId: current.tabId };
+  try {
+    const response = await fetch("/api/browser/input", { method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ ...target, input: { type: "resume", acknowledge: true } }) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.code !== 200 || !result.data || result.data.operator !== "agent") throw new Error(result.message || "恢复未完成");
+    session.value = { ...current, ...result.data };
+    controlPaused.value = false;
+    inputError.value = "";
+  } catch {
+    controlPaused.value = true;
+    inputError.value = "恢复未完成，已保持暂停，请重试";
+  } finally {
+    resumePending.value = false;
+  }
+}
 const dialogScreenTarget = ref<HTMLElement>();
 const frameImage = ref<HTMLImageElement>();
 const keyboardInput = ref<HTMLTextAreaElement>();
 const frameViewport = ref({ width: 0, height: 0 });
+/** 当前画面帧的坐标版本；视口或缩放变化后旧帧坐标作废。 */
+let frameCoordinateVersion: number | undefined;
 const inputError = ref("");
 const addressDraft = ref("");
 const addressInput = ref<InstanceType<typeof ElInput>>();
 const navigationPending = ref(false);
-const canInteract = computed(() => props.interactive && props.active && props.live !== false && status.value === "live");
-const canNavigate = computed(() => canInteract.value && session.value?.status === "running" && !!session.value.tabId && !!browserScope.value && !navigationPending.value);
+const commandError = ref("");
+const tabList = ref<BrowserTabSummary[]>([]);
+const tabListOpen = ref(false);
+const sendingCommand = ref(false);
+const screenshotPreview = ref("");
+type TabInput = Extract<BrowserInput, { type: "tabs" | "newTab" | "closeTab" | "selectTab" }>;
+let pendingTabInput: TabInput | undefined;
+/** 自动输入只在 Agent 操作、未暂停且宿主已确认时可用；人工接管/接管中/失败暂停都会停发。 */
+const canControl = computed(() => !props.embedded && props.interactive && props.active && props.live !== false && status.value === "live" && !takeoverPending.value);
+const canInteract = computed(() => canControl.value && operator.value === "agent" && !controlPaused.value && !pausedForReconcile.value);
+const canNavigate = computed(() => canControl.value && session.value?.status === "running" && !!session.value.tabId && !!browserScope.value && !navigationPending.value);
 const composing = ref(false);
 type InputTarget = BrowserScope & { sessionId: string; tabId: string };
 let inputTarget: InputTarget | undefined;
@@ -76,6 +218,7 @@ const inputQueue: { input: BrowserInput; target: InputTarget; controller: AbortC
 let sendingInput = false;
 const pressedKeys = new Map<string, string>();
 const pressedButtons = new Map<number, 1 | 2>();
+const pressedVersions = new Map<number, number | undefined>();
 let capturedPointer: { element: HTMLElement; id: number } | undefined;
 let moveTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingMove: BrowserInput | undefined;
@@ -119,7 +262,22 @@ function readSession(tool: ToolCall): PanelSession | undefined {
     if (!value || typeof value !== "object" || !("browserSessionId" in value) || typeof value.browserSessionId !== "string" || !value.browserSessionId.trim()) return;
     const data = value as Record<string, unknown>;
     if (data.status !== "running" && data.status !== "closed") return;
-    return { browserSessionId: value.browserSessionId, status: data.status, tabId: typeof data.tabId === "string" ? data.tabId : undefined, title: typeof data.title === "string" ? data.title : undefined, url: typeof data.url === "string" ? data.url : undefined, canGoBack: typeof data.canGoBack === "boolean" ? data.canGoBack : undefined, canGoForward: typeof data.canGoForward === "boolean" ? data.canGoForward : undefined };
+    const pending = data.pendingScreenshot && typeof data.pendingScreenshot === "object" && typeof (data.pendingScreenshot as { requestId?: unknown }).requestId === "string" && typeof (data.pendingScreenshot as { region?: unknown }).region === "string"
+      ? { requestId: (data.pendingScreenshot as { requestId: string }).requestId, tabId: String((data.pendingScreenshot as { tabId?: unknown }).tabId ?? ""), documentId: String((data.pendingScreenshot as { documentId?: unknown }).documentId ?? ""), region: (data.pendingScreenshot as { region: string }).region, requestedAt: Number((data.pendingScreenshot as { requestedAt?: unknown }).requestedAt ?? 0) }
+      : undefined;
+    return {
+      browserSessionId: value.browserSessionId,
+      status: data.status,
+      tabId: typeof data.tabId === "string" ? data.tabId : undefined,
+      title: typeof data.title === "string" ? data.title : undefined,
+      url: typeof data.url === "string" ? data.url : undefined,
+      canGoBack: typeof data.canGoBack === "boolean" ? data.canGoBack : undefined,
+      canGoForward: typeof data.canGoForward === "boolean" ? data.canGoForward : undefined,
+      operator: data.operator === "human" ? "human" : "agent",
+      generation: typeof data.generation === "number" ? data.generation : undefined,
+      reconcileRequired: data.reconcileRequired === true,
+      ...(pending ? { pendingScreenshot: pending } : {}),
+    };
   } catch { return; }
 }
 
@@ -164,12 +322,145 @@ function navigateAddress(event: Event | KeyboardEvent) {
   } catch { inputError.value = "请输入不含账号密码的有效 HTTP/HTTPS 网页地址"; }
 }
 
+/** 标签操作统一走 /api/browser/input 的会话与标签字段；不重载原页，也不请求不存在的 command 接口。 */
+async function sendTabInput(input: TabInput) {
+  if (sendingCommand.value) return;
+  const current = session.value;
+  const scope = browserScope.value;
+  if (!current || !scope) return;
+  sendingCommand.value = true;
+  commandError.value = "";
+  pendingTabInput = undefined;
+  const target = { ...scope, sessionId: current.browserSessionId, tabId: current.tabId ?? "" };
+  try {
+    // 逐项校验响应状态：非 2xx/非 200 code 不更新会话，保留原页与输入，只给出未完成与重试入口。
+    const response = await fetch("/api/browser/input", { method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ ...target, input }) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.code !== 200 || !result.data) {
+      if (response.status === 404 && result.message?.includes("会话")) {
+        commandError.value = "操作未完成，请重试";
+        pendingTabInput = input;
+        return;
+      }
+      commandError.value = "操作未完成，请重试";
+      pendingTabInput = input;
+      return;
+    }
+    const data = result.data as Partial<BrowserSessionState> & { tabs?: BrowserTabSummary[] };
+    session.value = { ...current, ...data };
+    if (Array.isArray(data.tabs)) {
+      tabList.value = data.tabs.filter(tab => typeof tab?.tabId === "string");
+      tabListOpen.value = true;
+    }
+    if (input.type === "selectTab" && data.tabId && data.tabId !== current.tabId) {
+      frame.value = "";
+      resetInput();
+    }
+    commandError.value = "";
+  } catch {
+    commandError.value = "操作未完成，请重试";
+    pendingTabInput = input;
+  } finally {
+    sendingCommand.value = false;
+  }
+}
+
+function requestTabs() {
+  if (!canNavigate.value) return;
+  void sendTabInput({ type: "tabs" });
+}
+
+function requestNewTab() {
+  if (!canNavigate.value) return;
+  void sendTabInput({ type: "newTab" });
+}
+
+function requestCloseTab() {
+  if (!canNavigate.value) return;
+  void sendTabInput({ type: "closeTab" });
+}
+
+function selectBrowserTab(tab: BrowserTabSummary) {
+  if (!tab?.tabId || sendingCommand.value) return;
+  void sendTabInput({ type: "selectTab", tabId: tab.tabId });
+}
+
+function retryCommand() {
+  if (!pendingTabInput || sendingCommand.value) return;
+  const input = pendingTabInput;
+  pendingTabInput = undefined;
+  void sendTabInput(input);
+}
+
+/** 截图先问本人：拒绝时不产生任何图像字节；同意后走 input 接口仅截本次一张。 */
+async function requestScreenshot() {
+  if (!canControl.value || !session.value?.tabId) return;
+  const consent = window.confirm("截取当前网页画面并交给本地工作台？仅回传本次允许的结果。");
+  const decision = screenshotWithConsent({ consent });
+  if (!decision.granted) {
+    inputError.value = "已取消截图，本次没有回传图像";
+    return;
+  }
+  inputError.value = "";
+  const current = session.value;
+  const scope = browserScope.value;
+  if (!scope || !current.tabId) return;
+  sendingCommand.value = true;
+  try {
+    const response = await fetch("/api/browser/input", { method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ ...scope, sessionId: current.browserSessionId, tabId: current.tabId, input: { type: "screenshot" } }) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.code !== 200 || !result.data?.screenshot?.data) throw new Error(result.message || "截图没有完成");
+    screenshotPreview.value = `data:${result.data.screenshot.mimeType || "image/jpeg"};base64,${result.data.screenshot.data}`;
+    inputError.value = "";
+  } catch {
+    inputError.value = "截图没有完成，请稍后重试";
+  } finally {
+    sendingCommand.value = false;
+  }
+}
+
+async function approveScreenshot() {
+  const pending = session.value?.pendingScreenshot;
+  if (!pending) return;
+  await sendScreenshotDecision({ type: "screenshotApproval", requestId: pending.requestId, region: pending.region });
+}
+
+async function rejectScreenshot() {
+  const pending = session.value?.pendingScreenshot;
+  if (!pending) return;
+  await sendScreenshotDecision({ type: "screenshotReject", requestId: pending.requestId });
+}
+
+async function sendScreenshotDecision(input: Extract<BrowserInput, { type: "screenshotApproval" | "screenshotReject" }>) {
+  const current = session.value;
+  const scope = browserScope.value;
+  if (!current?.tabId || !scope) return;
+  try {
+    const response = await fetch("/api/browser/input", { method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ ...scope, sessionId: current.browserSessionId, tabId: current.tabId, input }) });
+    const result = await response.json().catch(() => ({}));
+    if (response.ok && result.code === 200 && result.data) session.value = { ...current, ...result.data };
+    else inputError.value = "截图许可未生效，请重试";
+  } catch {
+    inputError.value = "截图许可未生效，请重试";
+  }
+}
+
 function navigateBrowser(input: Extract<BrowserInput, { type: "navigate" | "back" | "forward" | "reload" }>) {
   if (!canNavigate.value) return;
   resetInput();
   inputError.value = "";
   navigationPending.value = true;
   sendInput(input);
+}
+
+/** 视口或缩放变化后，旧帧上尚未派发的移动与滚轮作废；按下/抬起等手势保持原顺序。 */
+function discardPendingPointer() {
+  clearTimeout(moveTimer);
+  moveTimer = undefined;
+  pendingMove = undefined;
+  clearTimeout(wheelTimer);
+  wheelTimer = undefined;
+  pendingWheel = undefined;
 }
 
 function resetInput() {
@@ -179,14 +470,11 @@ function resetInput() {
   inputController.abort();
   inputController = new AbortController();
   inputQueue.length = 0;
-  clearTimeout(moveTimer);
-  moveTimer = undefined;
-  pendingMove = undefined;
-  clearTimeout(wheelTimer);
-  wheelTimer = undefined;
-  pendingWheel = undefined;
+  pendingInputCount.value = 0;
+  discardPendingPointer();
   pressedKeys.clear();
   pressedButtons.clear();
+  pressedVersions.clear();
   const pointer = capturedPointer;
   capturedPointer = undefined;
   if (pointer?.element.hasPointerCapture(pointer.id)) pointer.element.releasePointerCapture(pointer.id);
@@ -225,7 +513,16 @@ watch([() => props.active, browserScope, () => session.value?.browserSessionId, 
     sessionIdentity = identity;
     sessionEnded = false;
     frame.value = "";
+    frameViewport.value = { width: 0, height: 0 };
+    frameCoordinateVersion = undefined;
     connectionMessage.value = "";
+    controlPaused.value = false;
+    takeoverPending.value = false;
+    commandError.value = "";
+    pendingTabInput = undefined;
+    tabList.value = [];
+    tabListOpen.value = false;
+    screenshotPreview.value = "";
   }
   if (!active) { expanded.value = false; status.value = "paused"; return; }
   // ACT: 同一浏览器可跨轮复用；旧轮只保留已收到的末帧，不重连获取后续轮次的画面。
@@ -243,7 +540,12 @@ function receiveEvent(event: BrowserStreamEvent, sessionId: string) {
   if (event.type === "state") {
     const state = event.session;
     if (!state || state.browserSessionId !== sessionId || typeof state.tabId !== "string" || typeof state.url !== "string" || typeof state.title !== "string" || !["running", "closed"].includes(state.status)) throw new Error("浏览器状态无效");
-    if (state.tabId !== session.value?.tabId) { frame.value = ""; resetInput(); }
+    if (state.tabId !== session.value?.tabId) {
+      frame.value = "";
+      frameViewport.value = { width: 0, height: 0 };
+      frameCoordinateVersion = undefined;
+      resetInput();
+    }
     session.value = state;
     if (state.status === "closed") { endSession(); return false; }
     status.value = frame.value ? "live" : "waiting";
@@ -251,7 +553,11 @@ function receiveEvent(event: BrowserStreamEvent, sessionId: string) {
   if (event.type === "frame") {
     if (event.sessionId !== sessionId || event.tabId !== session.value?.tabId) return true;
     if (event.mimeType !== "image/jpeg" || typeof event.data !== "string" || !event.data) throw new Error("浏览器画面无效");
+    const viewportChanged = frameViewport.value.width !== event.width || frameViewport.value.height !== event.height;
+    const versionChanged = frameCoordinateVersion !== undefined && event.coordinateVersion !== undefined && event.coordinateVersion !== frameCoordinateVersion;
+    if (viewportChanged || versionChanged) discardPendingPointer();
     frameViewport.value = { width: event.width, height: event.height };
+    frameCoordinateVersion = event.coordinateVersion;
     frame.value = `data:image/jpeg;base64,${event.data}`;
     connectionMessage.value = "";
     status.value = "live";
@@ -326,18 +632,23 @@ function screenPoint(event: MouseEvent, outside = false) {
   return { x: x / width * frameViewport.value.width, y: y / height * frameViewport.value.height };
 }
 
-function sendInput(input: BrowserInput) {
+function sendInput(input: BrowserInput, coordinateVersion: number | undefined = frameCoordinateVersion) {
   const current = session.value;
   const scope = browserScope.value;
   if (!canInteract.value || !current?.tabId || !scope || !streamController) return;
   if (navigationPending.value && !["navigate", "back", "forward", "reload"].includes(input.type)) return;
   const target = { ...scope, sessionId: current.browserSessionId, tabId: current.tabId };
   inputTarget = target;
-  const queued = { input, target, controller: inputController };
+  // 指针事件随当前帧坐标版本派发；视口变化后宿主会拒绝旧版本坐标，不误触新位置。
+  const outgoing: BrowserInput = (input.type === "mouse" || input.type === "click" || input.type === "wheel") && coordinateVersion !== undefined
+    ? { ...input, coordinateVersion }
+    : input;
+  const queued = { input: outgoing, target, controller: inputController };
   // ACT: HTTP 慢于指针移动时只保留尚未发送的最新位置；按下、抬起和键盘事件仍严格排序。
   const previous = inputQueue.at(-1);
-  if (input.type === "mouse" && input.event === "move" && previous?.input.type === "mouse" && previous.input.event === "move") inputQueue[inputQueue.length - 1] = queued;
+  if (outgoing.type === "mouse" && outgoing.event === "move" && previous?.input.type === "mouse" && previous.input.event === "move") inputQueue[inputQueue.length - 1] = queued;
   else inputQueue.push(queued);
+  pendingInputCount.value = inputQueue.length;
   void drainInput();
 }
 
@@ -346,6 +657,7 @@ async function drainInput() {
   sendingInput = true;
   while (inputQueue.length) {
     const { input, target, controller } = inputQueue.shift()!;
+    pendingInputCount.value = inputQueue.length;
     await releasePending;
     if (controller.signal.aborted) continue;
     try {
@@ -366,6 +678,7 @@ async function drainInput() {
     }
   }
   sendingInput = false;
+  pendingInputCount.value = 0;
 }
 
 function inputModifiers(event: MouseEvent | KeyboardEvent): ("Alt" | "Control" | "Meta" | "Shift")[] {
@@ -391,8 +704,10 @@ function downScreen(event: MouseEvent) {
   flushMove();
   flushWheel();
   const clickCount = event.detail > 1 ? 2 : 1;
+  const coordinateVersion = frameCoordinateVersion;
   pressedButtons.set(event.button, clickCount);
-  sendInput({ type: "mouse", event: "down", ...point, button: mouseButton(event.button), clickCount, modifiers: inputModifiers(event) });
+  pressedVersions.set(event.button, coordinateVersion);
+  sendInput({ type: "mouse", event: "down", ...point, button: mouseButton(event.button), clickCount, modifiers: inputModifiers(event) }, coordinateVersion);
 }
 
 function moveScreen(event: PointerEvent) {
@@ -412,10 +727,12 @@ function flushMove() {
 function upScreen(event: MouseEvent) {
   const clickCount = pressedButtons.get(event.button);
   if (!clickCount) return;
+  const coordinateVersion = pressedVersions.get(event.button);
   flushMove();
   const point = screenPoint(event, true);
-  if (point) sendInput({ type: "mouse", event: "up", ...point, button: mouseButton(event.button), clickCount, modifiers: inputModifiers(event) });
+  if (point) sendInput({ type: "mouse", event: "up", ...point, button: mouseButton(event.button), clickCount, modifiers: inputModifiers(event) }, coordinateVersion);
   pressedButtons.delete(event.button);
+  pressedVersions.delete(event.button);
   if (!pressedButtons.size) capturedPointer = undefined;
 }
 
@@ -483,13 +800,27 @@ function visibilityChanged() {
   if (document.hidden) resetInput();
 }
 
+function handleOffline() {
+  offline.value = true;
+  // ACT: 离线先停本地待发输入；恢复按钮在重新连上并由本人确认前不可恢复任务。
+  controlPaused.value = true;
+  resetInput();
+}
+function handleOnline() {
+  offline.value = false;
+}
 onMounted(() => {
+  offline.value = typeof navigator !== "undefined" && navigator.onLine === false;
   window.addEventListener("blur", resetInput);
+  window.addEventListener("offline", handleOffline);
+  window.addEventListener("online", handleOnline);
   document.addEventListener("visibilitychange", visibilityChanged);
 });
 onBeforeUnmount(() => {
   stopStream();
   window.removeEventListener("blur", resetInput);
+  window.removeEventListener("offline", handleOffline);
+  window.removeEventListener("online", handleOnline);
   document.removeEventListener("visibilitychange", visibilityChanged);
 });
 </script>
@@ -531,7 +862,35 @@ onBeforeUnmount(() => {
   background: var(--el-bg-color-overlay);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--el-text-color-primary) 4%, transparent);
   .browserHeader { flex-shrink: 0; height: 30px; padding: 0 6px 0 8px; }
-  .browserFooter {
+  .browserTakeoverBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+
+  .browserOrigin {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .browserOperator {
+    margin-left: auto;
+  }
+
+  .humanOperator {
+    color: var(--el-color-warning);
+  }
+
+  .browserLimited {
+    color: var(--el-color-warning);
+  }
+}
+
+.browserFooter {
     display: flex;
     flex-shrink: 0;
     align-items: center;
@@ -582,6 +941,7 @@ onBeforeUnmount(() => {
   touch-action: none;
   background: var(--el-fill-color-light);
   &.expandedScreen { aspect-ratio: auto; height: min(72vh, calc(100dvh - 130px)); max-height: none; border-radius: 6px; }
+  &.embeddedScreen { touch-action: auto; }
   .browserFrame { display: block; width: 100%; height: 100%; object-fit: contain; }
   .browserKeyboardInput { position: absolute; bottom: 8px; left: 8px; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
   .browserNotice {

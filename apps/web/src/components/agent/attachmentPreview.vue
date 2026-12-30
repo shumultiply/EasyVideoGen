@@ -55,24 +55,35 @@ const props = withDefaults(defineProps<{ attachment: AgentAttachment; directory?
 const emit = defineEmits<{ remove: []; restore: [] }>();
 const isText = computed(() => props.attachment.mimeType === "text/plain");
 const isMedia = computed(() => /^(image|video)\//.test(props.attachment.mimeType));
+// ACT: 服务端把“计划发送”和“确认发送成功”分开下发；未确认前不能标为已发送或可见。
+const imagePendingSend = computed(() => props.attachment.imagePlanned === true && props.attachment.imageSent !== true);
 // ACT: 缩略图只代表用户已上传；当前模型是否能看到图片由服务端能力判断，不能把两者混为一谈。
 const attachmentContextNote = computed(() => {
+  // ACT: 服务端按附件给出的 visible/offloaded 才能说明该附件本轮的真实输入状态；旧消息仍回退消息级 contextVisible。
+  const offloaded = props.attachment.offloaded === true;
   if (props.attachment.mimeType.startsWith("image/")) {
     const input = props.imageInput ?? props.attachment.imageInput;
     if (input === "unsupported") return "不可见";
-    if (props.contextVisible === false) return "未送模型";
+    if (imagePendingSend.value && !offloaded) return "发送未确认";
+    if (props.contextVisible === false) return offloaded ? "已卸载" : "未送模型";
     if (input === "unknown" || props.attachment.imageInput === "unknown") return "未声明";
     if (props.attachment.imageSent === false) return "未发送";
     return "";
   }
+  if (props.contextVisible === false) return offloaded ? "已卸载" : "未送模型";
   if (props.attachment.contentTruncated) return "已截断";
   if (props.attachment.imageSent === false) return "未发送";
   return "";
 });
 // ACT: 状态只说明本轮模型上下文，不代表附件被移除或工作区文件被删除。
-const attachmentContextTitle = computed(() => props.contextVisible === false
-  ? "文件已上传并保存在工作区，本轮未进入模型上下文"
-  : `已上传；${attachmentContextNote.value}`);
+const attachmentContextTitle = computed(() => {
+  if (imagePendingSend.value && props.attachment.offloaded !== true) return "文件已上传并保存在工作区，本轮请求尚未确认发送该图片";
+  return props.contextVisible === false
+    ? props.attachment.offloaded === true
+      ? "文件已上传并保存在工作区，本轮因上下文预算被移出模型输入"
+      : "文件已上传并保存在工作区，本轮未进入模型上下文"
+    : `已上传；${attachmentContextNote.value}`;
+});
 const textPreviewVisible = ref(false);
 const textContent = ref("");
 const textLoading = ref(false);

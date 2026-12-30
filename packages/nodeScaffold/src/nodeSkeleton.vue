@@ -53,14 +53,14 @@
             :tag="downloadUrl ? 'a' : 'button'"
             :href="downloadUrl || undefined"
             :download="downloadName"
-            :icon="IconDownload"
+            :icon="downloadSaved ? IconCheck : IconDownload"
             :disabled="!downloadUrl"
             :loading="downloading"
             :aria-busy="downloading"
             text
-            :title="downloading ? '正在保存…' : '下载'"
-            aria-label="下载"
-            @downloadstate="downloading = $event.detail"
+            :title="downloading ? '正在保存…' : downloadSaved ? '已保存' : downloadStarted ? '已开始下载' : '下载'"
+            :aria-label="downloading ? '正在保存' : downloadSaved ? '已保存' : downloadStarted ? '已开始下载' : '下载'"
+            @downloadstate="onDownloadState"
             @click.stop />
           <el-button
             v-if="fullscreenVisible"
@@ -188,6 +188,7 @@ import {
   IconCopyPlus,
   IconFolderPlus,
   IconDownload,
+  IconCheck,
   IconMaximize,
   IconBox,
   IconCircleDashed,
@@ -210,6 +211,32 @@ const topVisible = defineModel<boolean>("topVisible", { default: false });
 const bottomVisible = defineModel<boolean>("bottomVisible", { default: false });
 const emit = defineEmits<{ fullscreen: [] }>();
 const downloading = ref(false);
+const downloadSaved = ref(false);
+const downloadStarted = ref(false);
+let downloadSavedTimer: ReturnType<typeof setTimeout> | undefined;
+type DownloadStateDetail = boolean | { saving?: boolean; saved?: boolean; started?: boolean };
+function onDownloadState(event: Event) {
+  const detail = (event as CustomEvent<DownloadStateDetail>).detail;
+  if (typeof detail === "boolean") {
+    downloading.value = detail;
+    return;
+  }
+  downloading.value = detail?.saving === true;
+  if (detail?.saving) {
+    downloadSaved.value = false;
+    downloadStarted.value = false;
+    return;
+  }
+  clearTimeout(downloadSavedTimer);
+  if (detail?.saved !== true && detail?.started !== true) {
+    downloadSaved.value = false;
+    downloadStarted.value = false;
+    return;
+  }
+  downloadSaved.value = detail?.saved === true;
+  downloadStarted.value = detail?.started === true;
+  downloadSavedTimer = setTimeout(() => { downloadSaved.value = false; downloadStarted.value = false; }, 1500);
+}
 const props = withDefaults(
   defineProps<
     NodeData & {
@@ -274,6 +301,7 @@ watch(() => props.loading, loading => {
   } else documentContext?.mounts.set(nodeId, mountDocument);
 }, { immediate: true });
 onScopeDispose(() => {
+  clearTimeout(downloadSavedTimer);
   documentLease = undefined;
   if (documentContext?.mounts.get(nodeId) !== mountDocument) return;
   documentContext.mounts.delete(nodeId);

@@ -259,7 +259,7 @@ function updatePlayback(time: number | undefined) {
         &:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -3px; } &:disabled { cursor: default; opacity: 0.65; }
       }
     }
-    .playhead { position: absolute; top: 22px; bottom: 0; width: 1px; background: var(--el-color-danger); pointer-events: none; &::before { content: ""; position: absolute; top: -4px; left: -4px; width: 9px; height: 9px; background: inherit; clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%); } }
+    .playhead { position: absolute; top: 22px; bottom: 0; width: 1px; background: var(--el-color-warning); pointer-events: none; &::before { content: ""; position: absolute; top: -4px; left: -4px; width: 9px; height: 9px; background: inherit; clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%); } }
     .cursorInput {
       position: absolute; inset: 0 -6px; width: calc(100% + 12px); height: 100%; margin: 0; opacity: 0; appearance: none; pointer-events: none; touch-action: none;
       // ACT: 仅游标附近的滑块接收拖动，其余区域用于选择片段。

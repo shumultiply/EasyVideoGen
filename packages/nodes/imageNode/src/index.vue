@@ -21,7 +21,7 @@
         :disabled="uploading"
         alt="节点图片"
         @load="resizeImage"
-        @error="ElMessage.error('无法预览该图片')" />
+        @error="ElMessage.warning('无法预览该图片')" />
       <input ref="fileInput" class="fileInput" type="file" accept="image/*" aria-label="选择图片" :disabled="uploading" @change="uploadImage" />
       <el-button
         v-if="!outputFile"
@@ -48,6 +48,8 @@ import { IconPhoto, IconUpload, IconPencil } from "@tabler/icons-vue";
 import { ElButton, ElImageViewer, ElMessage } from "element-plus";
 import { nodeSkeleton, nodeTools, useNode, useNodeVersions, z, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
 import { uploadedResourceLabel } from "@easyvideogen/node-shared/resourceName";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
+import { videoContinuationSchema } from "@easyvideogen/node-shared/videoSettings";
 import imageEditor from "./components/imageEditor.vue";
 
 defineOptions({
@@ -61,7 +63,7 @@ defineOptions({
 const { node, nodeProps, outputs, nodeEvent, files, updateNodeInternals } = useNode({
   label: "图片",
 });
-const { candidateEntry, applyVersion } = useNodeVersions(outputs, "image", "IMAGE");
+const { candidateEntry, findDuplicateVersion, applyVersion } = useNodeVersions(outputs, "image", "IMAGE");
 const fileInput = ref<HTMLInputElement>();
 const editor = ref<InstanceType<typeof imageEditor>>();
 const paintToolbar = ref<HTMLElement>();
@@ -123,7 +125,7 @@ nodeTools.register({
     provenance: z.strictObject({ shotId: z.string().trim().min(1).max(128).optional(), inputs: z.array(z.strictObject({
       nodeId: z.string().min(1), handle: z.string().optional(), kind: z.enum(["media", "text"]).optional(),
       version: z.number().int().positive().optional(), url: z.string(), sha256: z.string().optional(),
-    })) }).optional(),
+    })), continuation: videoContinuationSchema.optional() }).optional(),
     lineage: z.strictObject({
       schema: z.literal(1), lineageId: z.string().min(1), shotId: z.string().trim().min(1).max(128).optional(), role: z.string().min(1), version: z.number().int().positive(),
       derivedFrom: z.array(z.strictObject({ nodeId: z.string().min(1), version: z.number().int().positive().optional(), handle: z.string().optional() })),
@@ -132,9 +134,11 @@ nodeTools.register({
     }).optional(),
   }),
   execute({ url, mimeType, prompt, model, params, inputsHash, provenance, lineage }) {
+    const duplicate = findDuplicateVersion({ url, mimeType }, params);
+    if (duplicate) return { version: duplicate.version, prompt: duplicate.prompt, duplicate: true };
     const entry = applyVersion({ url, mimeType }, "generate", "active", { prompt, model, params, inputsHash, provenance });
     if (lineage) node.data.lineage = lineage;
-    return { version: entry.version, prompt: entry.prompt };
+    return { version: entry.version, prompt: entry.prompt, duplicate: entry.duplicate === true };
   },
 });
 
@@ -156,8 +160,8 @@ async function uploadImage(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   if (!file || uploading.value || editor.value?.busy) return;
-  if (!file.type.startsWith("image/")) return void ElMessage.error("请选择图片文件");
-  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.error("图片不能为空且不能超过 100 MB");
+  if (!file.type.startsWith("image/")) return void ElMessage.warning("请选择图片文件");
+  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.warning("图片不能为空且不能超过 100 MB");
   uploading.value = true;
   try {
     const url = await files.uploadFile(file);
@@ -174,8 +178,7 @@ async function uploadImage(event: Event) {
 }
 
 function showError(error: unknown, fallback: string) {
-  const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
-  ElMessage.error(message || (error instanceof Error ? error.message : fallback));
+  ElMessage.warning(userFacingErrorMessage(error, fallback));
 }
 </script>
 

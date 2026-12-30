@@ -1,8 +1,8 @@
 import { $ } from "bun";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "@easyvideogen/file";
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "@easyvideogen/file";
 import { dirname, relative, resolve } from "node:path";
-import sharedConfig from "../../electrobun.config";
 import prepareMacDmg from "../../apps/desktop/scripts/macDmg";
+import prepareTypes from "./prepareTypes";
 
 const projectDir = resolve(import.meta.dir, "../..");
 const compatDir = import.meta.dir;
@@ -35,20 +35,7 @@ for (const component of ["launcher", "extractor", "libasar.dylib", "libNativeWra
 }
 // ACT: 只清理脚本固定生成目录；源文件和独立 SDK 安装不在清理范围内。
 rmSync(generatedDir, { recursive: true, force: true });
-mkdirSync(generatedDir, { recursive: true });
-writeFileSync(resolve(generatedDir, "config.json"), JSON.stringify({
-  app: sharedConfig.app,
-  build: { bunVersion: sharedConfig.build.bunVersion },
-  release: sharedConfig.release,
-}, null, 2) + "\n");
-writeFileSync(resolve(generatedDir, "electrobun.ts"), `import { Utils } from "electrobun/bun";
-export * from "electrobun/bun";
-export { default } from "electrobun/bun";
-export { default as Updater } from "../updater";
-// ACT: 1.18.1 原生退出函数固定使用退出码 0，无法转交 2.0 的退出码参数。
-const utils = { ...Utils, quit: (exitCode?: number) => { void exitCode; Utils.quit(); } };
-export { utils as Utils };
-`);
+await prepareTypes();
 
 function modulePath(from: string, to: string) {
   return relative(dirname(from), to).replaceAll("\\", "/");

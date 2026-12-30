@@ -7,9 +7,9 @@ import {
   deserializeTimeline,
   emptyCanvasTimelineDocument,
   normalizeCanvasPath,
+  normalizeTimeline,
   readCanvasTimelineDocument,
   serializeCanvasTimelineDocument,
-  serializeTimeline,
   migrateTimeline,
   validateTimeline,
   type CanvasTimelineDocument,
@@ -37,9 +37,28 @@ export interface TimelineReadResult {
   readOnly?: boolean;
 }
 
+/** 旧工程迁移审计：首次写回前必须备份原文件，并告知哪些正文被截断。 */
+export interface TimelineMigrationNotice {
+  migratedFrom: number;
+  lossy: { clipId?: string; field: "text"; originalLength: number; keptLength: number }[];
+  /** 迁移时读到的整份文档 revision，用于说明备份对应哪一份原文。 */
+  sourceRevision: string;
+  /** 迁移前的原始文件文本；只在内存里用于写回前备份，不进入时间轴。 */
+  originalText: string;
+  /** 第一次写回前生成的原文备份路径；备份成功后才出现。 */
+  backupPath?: string;
+}
+
 export interface CanvasTimelineReadResult extends TimelineReadResult {
   /** 当前画布所属的整份多画布文档；保存时用于保留其他画布条目。 */
   document: CanvasTimelineDocument;
+  /** 旧版文档发生了迁移；宿主保存前先备份原文。 */
+  migration?: TimelineMigrationNotice;
+  /**
+   * ACT: 整份时间轴文档不存在（ENOENT），不是“文档存在但没有该画布条目”。
+   * 缺失时保存必须排他新建；文件存在但无条目时 revision 是整份文档真实哈希，保存要在原文档上 CAS 追加。
+   */
+  absent: boolean;
 }
 
 /**
@@ -50,7 +69,10 @@ export function createEmptyTimeline(name = translate("主时间轴")): Timeline 
   return createSharedEmptyTimeline(name);
 }
 
-function timelineFromValue(value: unknown): Timeline {
+function timelineFromValue(value: unknown): {
+  timeline: Timeline;
+  migration?: { migratedFrom: number; lossy: TimelineMigrationNotice["lossy"] };
+} {
   const migration = migrateTimeline(value);
   if (migration.readOnly) {
     const validated = validateTimeline(migration.value);
@@ -59,7 +81,12 @@ function timelineFromValue(value: unknown): Timeline {
   const timeline = deserializeTimeline(JSON.stringify(migration.value));
   const validated = validateTimeline(timeline);
   if (!validated.ok) throw new TimelineValidationError(validated.issues);
-  return validated.timeline!;
+  return {
+    timeline: validated.timeline!,
+    ...(migration.migratedFrom !== undefined
+      ? { migration: { migratedFrom: migration.migratedFrom, lossy: migration.lossy ?? [] } }
+      : {}),
+  };
 }
 
 function invalidIssue(message: string, code: TimelineIssue["code"] = "invalid_json"): TimelineIssue {
@@ -88,7 +115,7 @@ export async function readTimelineProject(files: Files, signal?: AbortSignal): P
     } catch (error) {
       throw new TimelineValidationError([invalidIssue(error instanceof Error ? error.message : "JSON 解析失败")]);
     }
-    return { timeline: timelineFromValue(parsed), status: "loaded", issues: [], revision: snapshot.revision };
+    return { timeline: timelineFromValue(parsed).timeline, status: "loaded", issues: [], revision: snapshot.revision };
   } catch (error) {
     if (error instanceof TimelineValidationError) {
       return { timeline: createEmptyTimeline(), status: "recovered", issues: [...error.issues], revision: snapshot.revision, readOnly: true };
@@ -107,7 +134,7 @@ export async function readCanvasTimelineProject(files: Files, canvasPath: string
     snapshot = await files.readTextSnapshot(canvasTimelineDocumentPath, { signal });
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status === 404) {
-      return { timeline: createEmptyTimeline(), status: "missing", issues: [], revision: "", document: emptyCanvasTimelineDocument() };
+      return { timeline: createEmptyTimeline(), status: "missing", issues: [], revision: "", document: emptyCanvasTimelineDocument(), absent: true };
     }
     throw error;
   }
@@ -117,24 +144,36 @@ export async function readCanvasTimelineProject(files: Files, canvasPath: string
   } catch (error) {
     return {
       timeline: createEmptyTimeline(), status: "recovered", issues: [invalidIssue(error instanceof Error ? error.message : "JSON 解析失败")],
-      revision: snapshot.revision, readOnly: true, document: emptyCanvasTimelineDocument(),
+      revision: snapshot.revision, readOnly: true, document: emptyCanvasTimelineDocument(), absent: false,
     };
   }
   const document = readCanvasTimelineDocument(parsed);
   if (!document) {
     return {
       timeline: createEmptyTimeline(), status: "recovered", issues: [invalidIssue("时间轴画布归属文件格式无效", "invalid_version")],
-      revision: snapshot.revision, readOnly: true, document: emptyCanvasTimelineDocument(),
+      revision: snapshot.revision, readOnly: true, document: emptyCanvasTimelineDocument(), absent: false,
     };
   }
   const key = canvasTimelineKey(document, canvasPath);
-  if (!key) return { timeline: createEmptyTimeline(), status: "missing", issues: [], revision: snapshot.revision, document };
+  if (!key) return { timeline: createEmptyTimeline(), status: "missing", issues: [], revision: snapshot.revision, document, absent: false };
   try {
-    return { timeline: timelineFromValue(document.timelines[key]), status: "loaded", issues: [], revision: snapshot.revision, document };
+    const parsedTimeline = timelineFromValue(document.timelines[key]);
+    return {
+      timeline: parsedTimeline.timeline,
+      status: "loaded",
+      issues: [],
+      revision: snapshot.revision,
+      document,
+      absent: false,
+      // ACT: 2→3 只是新增可选字段、不丢内容；只有真正发生旧格式迁移或截断时才提示备份。
+      ...(parsedTimeline.migration && (parsedTimeline.migration.migratedFrom < 2 || parsedTimeline.migration.lossy.length > 0)
+        ? { migration: { ...parsedTimeline.migration, sourceRevision: snapshot.revision, originalText: snapshot.text } }
+        : {}),
+    };
   } catch (error) {
     if (error instanceof TimelineValidationError) {
       return {
-        timeline: createEmptyTimeline(), status: "recovered", revision: snapshot.revision, readOnly: true, document,
+        timeline: createEmptyTimeline(), status: "recovered", revision: snapshot.revision, readOnly: true, document, absent: false,
         issues: error.issues.map(issue => ({ ...issue, path: `timelines[${key}].${issue.path}` })),
       };
     }
@@ -145,6 +184,8 @@ export async function readCanvasTimelineProject(files: Files, canvasPath: string
 /**
  * 保存当前画布条目，保留文档中其他画布的原始条目。
  * 返回归一化后的 Timeline 与更新后的文档，调用方用它替换内存状态。
+ * ACT: 整条保存链只做一次整轴规范化（含契约校验）和一次文档序列化；旧实现
+ * validate → serializeTimeline → JSON.parse → deserializeTimeline 会对同一份数据重复校验和解析。
  */
 export async function writeCanvasTimelineProject(
   files: Files,
@@ -152,22 +193,44 @@ export async function writeCanvasTimelineProject(
   canvasPath: string,
   timeline: Timeline,
   expectedRevision: string,
+  authority?: import("@/lib/workspaceFiles").WorkspaceWriteAuthority,
 ): Promise<{ timeline: Timeline; revision: string; document: CanvasTimelineDocument }> {
-  const validated = validateTimeline(timeline);
-  if (!validated.ok) throw new TimelineValidationError(validated.issues);
+  const normalized = normalizeTimeline(timeline);
   const key = canvasTimelineKey(document, canvasPath) ?? normalizeCanvasPath(canvasPath);
   if (!key) throw new Error("画布路径为空，无法保存时间轴");
-  const text = serializeTimeline(validated.timeline!);
   const nextDocument: CanvasTimelineDocument = {
     ...document,
-    timelines: { ...document.timelines, [key]: JSON.parse(text) as unknown },
+    timelines: { ...document.timelines, [key]: normalized },
   };
   await ensureTimelineDirectory(files);
   const revision = await files.writeTextSnapshot(canvasTimelineDocumentPath, serializeCanvasTimelineDocument(nextDocument), {
     revision: expectedRevision,
     encoding: "utf-8",
-  });
-  return { timeline: deserializeTimeline(text), revision, document: nextDocument };
+  }, authority);
+  return { timeline: normalized, revision, document: nextDocument };
+}
+
+/**
+ * 第一次写回迁移后的旧工程前，把原文备份到时间轴目录。
+ * 备份用排他新建，避免覆盖已有备份；失败时由调用方放弃写回，不能只留下迁移后的内容。
+ */
+export async function writeTimelineMigrationBackup(files: Files, notice: TimelineMigrationNotice, now = Date.now()): Promise<string> {
+  await ensureTimelineDirectory(files);
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const backupPath = `timeline/canvases.backup-${stamp}${attempt ? `-${attempt}` : ""}.json`;
+    try {
+      await files.write(backupPath, notice.originalText, true);
+      return backupPath;
+    } catch (error) {
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      if (status === 409 && attempt < 2) continue;
+      throw Object.assign(new Error(`旧版时间轴备份失败，本次未写回新版工程：${error instanceof Error ? error.message : String(error)}`), {
+        code: "BRIDGE_WRITE_REJECTED",
+      });
+    }
+  }
+  throw new Error("旧版时间轴备份失败，本次未写回新版工程");
 }
 
 /** 目录已存在时 mkdir 返回 EEXIST；其余错误照常抛出，不能假定 list 的 404 一定代表目录缺失。 */

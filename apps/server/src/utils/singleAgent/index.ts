@@ -290,7 +290,7 @@ export async function run(options: {
     if (!reply || reply.role !== "assistant") throw new Error("模型未返回回复");
     if (reply.stopReason === "error" || reply.stopReason === "aborted") {
       const message = reply.errorMessage || "模型请求失败";
-      // ACT: 猜测档位的模型被端点拒绝思考参数时自动降级并替换为提醒文案（E1 完整方案）。
+      // ACT: 猜测档位的模型被端点拒绝思考参数时自动降级并替换为提醒文案。
       throw new Error(maybeDowngradeReasoning(options.providerId, options.modelId, message) ?? message);
     }
     if (reply.stopReason === "length") throw new Error("模型回复因长度限制被截断，未能完整生成回答。");

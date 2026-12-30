@@ -4,7 +4,7 @@
       <router-view v-slot="{ Component: currentComponent }">
         <component :is="currentComponent" v-if="!routeRenderError" :key="routeViewKey" />
         <template v-else>
-          <el-result icon="error" title="页面没有正常显示" sub-title="项目文件没有被修改。可以重试重新挂载当前页面。">
+          <el-result icon="warning" title="页面没有正常显示" sub-title="项目文件没有被修改。可以重试重新挂载当前页面。">
             <template #extra>
               <el-button type="primary" @click="retryRoute">重试</el-button>
             </template>
@@ -65,6 +65,8 @@ import { desktopUpdateSnapshot, stopDesktopUpdateObservation } from "@/stores/de
 import { useWorkspaceStore } from "@/stores/workspace";
 import loadingPage from "@/components/loadingPage.vue";
 import { useMcpControl } from "@/lib/mcpControl";
+import { notificationTargetFromEvent, stagePendingNotificationTarget, consumePendingNotificationTarget } from "@/lib/notification";
+import router from "@/router";
 import { appCommandDefinitions, createCommandRegistry, type CommandContext } from "@/lib/commands";
 import ffmpegRequired from "@/components/settings/ffmpegRequired.vue";
 import desktopQuit from "@/components/desktopQuit.vue";
@@ -73,6 +75,24 @@ import "element-plus/theme-chalk/dark/css-vars.css";
 
 useMcpControl();
 const workspaceStore = useWorkspaceStore();
+
+// ACT: 通知激活监听常驻应用入口；首页收到目标时先打开对应项目并进入工作区，不能只暂存后停在 #/home。
+async function handleNotificationActivation(event: Event) {
+  const target = notificationTargetFromEvent(event);
+  if (!target) return;
+  stagePendingNotificationTarget(target);
+  if (router.currentRoute.value.path === "/workspace") return;
+  try {
+    await workspaceStore.openProject(target.directory);
+    await router.push("/workspace");
+  } catch (error) {
+    consumePendingNotificationTarget();
+    ElMessage.warning(`无法打开通知对应的项目：${error instanceof Error ? error.message : "项目不存在或不可访问"}`);
+  }
+}
+if (typeof window !== "undefined") window.addEventListener("easyvideogen:notification-activation", handleNotificationActivation);
+onBeforeUnmount(() => window.removeEventListener("easyvideogen:notification-activation", handleNotificationActivation));
+
 const routeRenderError = ref("");
 const routeViewKey = ref(0);
 function retryRoute() {
@@ -209,7 +229,7 @@ html {
     overflow: auto;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    color: var(--el-color-danger);
+    color: var(--el-color-warning);
     line-height: 1.7;
   }
 
@@ -252,7 +272,8 @@ input[inputmode="decimal"],
   unicode-bidi: isolate;
 }
 
-.routeRenderDetails {
+.routeRenderDetails,
+.startupFailureDetails {
   margin-top: 12px;
   color: var(--el-text-color-secondary);
   font-size: 12px;

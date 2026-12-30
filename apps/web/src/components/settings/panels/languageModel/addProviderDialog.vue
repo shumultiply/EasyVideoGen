@@ -29,7 +29,7 @@
             <el-text v-if="fetching" type="info" size="small">正在获取…</el-text>
             <el-button v-else-if="modelError" size="small" text :icon="IconRefresh" @click="modelRefresh++">重试</el-button>
           </div>
-          <el-alert v-if="modelError" :title="modelError" type="error" :closable="false" showIcon />
+          <el-alert v-if="modelError" :title="modelError" type="warning" :closable="false" showIcon />
           <div v-else-if="models.length" class="modelList" :style="{ height: `${Math.min(280, models.length * 38 + 36)}px` }" aria-label="模型列表">
             <el-auto-resizer>
               <template #default="{ height, width }">
@@ -39,7 +39,7 @@
           </div>
           <el-text v-else-if="!fetching" type="info" size="small">{{ formValues.apiKey ? '未获取到模型' : '填写 API Key 后自动获取模型列表' }}</el-text>
           <el-alert v-if="modelWarning" :title="modelWarning" type="warning" :closable="false" showIcon />
-          <el-alert v-if="formError" :title="formError" type="error" :closable="false" showIcon />
+          <el-alert v-if="formError" :title="formError" type="warning" :closable="false" showIcon />
         </section>
       </el-scrollbar>
     </div>

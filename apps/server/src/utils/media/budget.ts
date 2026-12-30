@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "@easyvideogen/file";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { getEasyVideoGenDatabase } from "@/utils/database";
 import { getMediaTaskBudgetCounts } from "@/utils/media/tasks";
 import { stableStringify } from "@/utils/media/modelOverrides";
-import { hasPendingAgentInput, isAutoAuthorizationCurrent, type AgentRunControl } from "@/agent/runtime/control";
+import { getAgentRunControlBySession, hasPendingAgentInput, isAutoAuthorizationCurrent, type AgentRunControl } from "@/agent/runtime/control";
 
 const mediaToolCall = new AsyncLocalStorage<string>();
 // ACT: 存控制引用而不是布尔快照；每次判断都读取运行中的实时状态。
@@ -236,7 +236,7 @@ export async function estimateMediaBudget(workspace: string, inputLines: BudgetL
   const counts = getMediaTaskBudgetCounts(workspace);
   // ACT: 已发生条数与时间窗共同参与 estimateId；旧 proceed 在新增任务或时间窗翻转后不再命中。
   const estimateId = budgetEstimateId(workspace, sortedLines, policy, counts, estimateNonce());
-  // ACT: committedQuantity 已含在途 pending/running（tasks.ts:662-671 按状态聚合），批量逐条提交时
+  // ACT: committedQuantity 已含在途 pending/running（由 getMediaTaskBudgetCounts 按状态聚合），批量逐条提交时
   // 后一条能看到前一条刚建的任务行；跨请求的并发由 withMediaBudgetLock 串行化，避免同一余量被重复放行。
   const existingByShot = new Map(counts.byShot.map(row => [row.shotId, row.quantity]));
   const requestedByShot = new Map<string, number>();
@@ -355,4 +355,224 @@ export function decideMediaBudget(workspace: string, decision: BudgetDecision, a
   database.run("INSERT INTO mediaBudgetDecisions (estimateId, workspace, decision, createdAt) VALUES (?, ?, ?, ?)",
     [decision.estimateId, workspace, JSON.stringify(saved), Date.now()]);
   return decision;
+}
+
+/** 预算门只回答「记账后放行 / 需要确认 / 策略硬阻止」；成本、授权与提交资格分开判断。 */
+export type MediaBudgetGate =
+  | { action: "proceed"; by: "user" | "auto" }
+  | { action: "confirm" }
+  | { action: "blocked"; reason: "projectLimit" | "shotLimit" };
+
+export function isMediaBudgetOverLimit(estimate: Pick<BudgetEstimate, "overProjectCount" | "overShotIds">) {
+  return estimate.overProjectCount || estimate.overShotIds.length > 0;
+}
+
+/** 策略为 block 时，项目总量或单镜超限都属于硬阻止；confirm 策略只允许普通入口进入用户确认。 */
+export function isMediaBudgetPolicyBlocked(estimate: Pick<BudgetEstimate, "overProjectCount" | "overShotIds" | "policy">) {
+  return isMediaBudgetOverLimit(estimate) && estimate.policy.onCountExceed === "block";
+}
+
+/**
+ * ACT: Agent 直连与节点入口共用这一个预算门。
+ * 达到项目条数或任一单镜上限都属于真实硬限制：策略 block 与无人值守都直接阻断；
+ * confirm 策略只给普通入口返回用户确认，不把创作/无人值守决策当付费许可。
+ */
+export function judgeMediaBudgetGate(estimate: BudgetEstimate, mode: { unattended: boolean }): MediaBudgetGate {
+  if (!isMediaBudgetOverLimit(estimate)) return { action: "proceed", by: "user" };
+  if (isMediaBudgetPolicyBlocked(estimate) || mode.unattended) {
+    return { action: "blocked", reason: estimate.overProjectCount ? "projectLimit" : "shotLimit" };
+  }
+  return { action: "confirm" };
+}
+
+/** 普通自动授权记账决定；绑定当前 run/控制代次，提交前仍要复核授权有效。超限批次不再走这里自动放行。 */
+export function recordAutoMediaBudgetDecision(workspace: string, estimate: BudgetEstimate, control: AgentRunControl): BudgetDecision {
+  const existing = getMediaBudgetDecision(workspace, estimate.estimateId);
+  // ACT: 旧的用户取消/拒绝不能冒充本次无人值守放行；先清掉再写本次 auto 决定。
+  if (existing && existing.action !== "proceed") clearMediaBudgetDecision(workspace, estimate.estimateId);
+  return decideMediaBudget(workspace, {
+    estimateId: estimate.estimateId,
+    action: "proceed",
+    approvedShotIds: [...new Set(estimate.lines.map(line => line.shotId))],
+    decidedAt: new Date().toISOString(),
+    by: "auto",
+    unattendedRunId: control.runId,
+    unattendedControlRevision: control.controlRevision,
+  }, estimate.lines, estimate.policy);
+}
+
+/** 节点入口按 sessionFile 找回同一份权威 control；拿不到时按普通确认处理。 */
+export function resolveMediaEntryControl(cwd: string, sessionFile?: string) {
+  if (!sessionFile) return undefined;
+  return getAgentRunControlBySession(resolve(cwd, ".agent/sessions", sessionFile));
+}
+
+export type MediaSubmissionEligibilityViolation = {
+  status: 409;
+  code: "MEDIA_TASK_PENDING_INPUT" | "MEDIA_TASK_AUTHORIZATION_REVOKED";
+  message: string;
+};
+
+/** 提交资格（与预算记账分离）：未处理新输入、自动授权失效必须在任何供应商提交前挡下。 */
+export function checkMediaSubmissionEligibility(input: {
+  control?: AgentRunControl;
+  /** 无人值守/自动动作才要求输入已处理；普通手动节点仍走确认卡。 */
+  automatic: boolean;
+  authorization?: { unattendedRunId?: string; unattendedControlRevision?: number };
+}): MediaSubmissionEligibilityViolation | undefined {
+  if (input.control && input.automatic && hasPendingAgentInput(input.control)) {
+    return { status: 409, code: "MEDIA_TASK_PENDING_INPUT", message: "检测到尚未处理的新用户输入，本次自动提交已挡下；请先读取新输入再决定是否继续" };
+  }
+  if (input.authorization && !isAutoAuthorizationCurrent(input.control, input.authorization)) {
+    return { status: 409, code: "MEDIA_TASK_AUTHORIZATION_REVOKED", message: "本次自动授权来自已关闭或已换代的无人值守 run，已作废；没有提交任何付费任务" };
+  }
+  return undefined;
+}
+
+// ── 单次意图的供应商费用锁：按镜头 + 请求号幂等占用，明确未下单才释放，状态未知转核对 ──
+
+export type MediaBudgetIntentStatus = "reserved" | "submitted" | "released" | "reconcileRequired";
+
+export type MediaBudgetIntent = {
+  reservationId: string;
+  shotId: string;
+  requestId: string;
+  estimateCap: number;
+  status: MediaBudgetIntentStatus;
+  manualApprovalId: string;
+  occupied: number;
+  createdAt: number;
+};
+
+export type ReserveMediaBudgetIntentInput = {
+  workspace: string;
+  shotId: string;
+  requestId: string;
+  /** 本次意图的估算上限；占用预算时按上限冻结。 */
+  estimateCap: number;
+  /** 人工批准记录；缺失或未批准时不占用、不发送。 */
+  manualApproval?: { approved: boolean; approvalId: string } | null;
+  /** 预算总额上限（含已在途占用）；缺省不设限。 */
+  budgetLimit?: number;
+  now?: () => number;
+};
+
+export type ReserveMediaBudgetIntentResult =
+  | { status: "reserved"; reservation: MediaBudgetIntent; duplicate: false; sent: 1 }
+  | { status: "duplicate"; reservation: MediaBudgetIntent; duplicate: true; sent: 0 }
+  | { status: "rejected"; code: "MEDIA_BUDGET_APPROVAL_REQUIRED" | "MEDIA_BUDGET_INVALID" | "MEDIA_BUDGET_EXCEEDED"; message: string; sent: 0 };
+
+type WorkspaceBudgetIntents = { reservations: Map<string, MediaBudgetIntent>; byRequest: Map<string, string>; occupiedByShot: Map<string, number>; occupiedTotal: number };
+
+const budgetIntentStores = new Map<string, WorkspaceBudgetIntents>();
+
+function budgetIntentStore(workspace: string) {
+  let store = budgetIntentStores.get(workspace);
+  if (!store) {
+    store = { reservations: new Map(), byRequest: new Map(), occupiedByShot: new Map(), occupiedTotal: 0 };
+    budgetIntentStores.set(workspace, store);
+  }
+  return store;
+}
+
+/** 测试/进程内清理：清空某个工作区的意图预算锁。 */
+export function resetMediaBudgetIntents(workspace?: string) {
+  if (workspace === undefined) budgetIntentStores.clear();
+  else budgetIntentStores.delete(workspace);
+}
+
+function recalcOccupancy(store: WorkspaceBudgetIntents) {
+  store.occupiedTotal = 0;
+  store.occupiedByShot.clear();
+  for (const intent of store.reservations.values()) {
+    if (intent.occupied <= 0) continue;
+    store.occupiedTotal += intent.occupied;
+    store.occupiedByShot.set(intent.shotId, (store.occupiedByShot.get(intent.shotId) ?? 0) + intent.occupied);
+  }
+}
+
+/**
+ * 占用一次供应商费用意图：同镜头同请求号并发两次只占一次；超预算或缺少人工批准时 0 发送。
+ * ACT: 幂等键是 shotId + requestId，占用按估算上限冻结；只有明确未下单才释放，未知转核对且不自动重发。
+ */
+export function reserveMediaBudgetIntent(input: ReserveMediaBudgetIntentInput): ReserveMediaBudgetIntentResult {
+  const store = budgetIntentStore(input.workspace);
+  const requestKey = `${input.shotId}\u0000${input.requestId}`;
+  const existingId = store.byRequest.get(requestKey);
+  if (existingId) {
+    const existing = store.reservations.get(existingId);
+    if (existing) return { status: "duplicate", reservation: existing, duplicate: true, sent: 0 };
+  }
+  if (!Number.isFinite(input.estimateCap) || input.estimateCap < 0) return { status: "rejected", code: "MEDIA_BUDGET_INVALID", message: "估算上限必须是非负有限数值，本次 0 发送", sent: 0 };
+  if (!input.manualApproval || input.manualApproval.approved !== true || !input.manualApproval.approvalId) {
+    return { status: "rejected", code: "MEDIA_BUDGET_APPROVAL_REQUIRED", message: "缺少人工批准记录，本次未占用预算且 0 发送", sent: 0 };
+  }
+  if (input.budgetLimit !== undefined) {
+    const remaining = input.budgetLimit - store.occupiedTotal;
+    if (input.estimateCap > remaining) {
+      return { status: "rejected", code: "MEDIA_BUDGET_EXCEEDED", message: `本次估算上限 ${input.estimateCap} 超过剩余预算 ${Math.max(0, remaining)}，本次 0 发送`, sent: 0 };
+    }
+  }
+  const now = (input.now ?? Date.now)();
+  const intent: MediaBudgetIntent = {
+    reservationId: `media-budget-intent-${crypto.randomUUID()}`,
+    shotId: input.shotId,
+    requestId: input.requestId,
+    estimateCap: input.estimateCap,
+    status: "reserved",
+    manualApprovalId: input.manualApproval.approvalId,
+    occupied: input.estimateCap,
+    createdAt: now,
+  };
+  store.reservations.set(intent.reservationId, intent);
+  store.byRequest.set(requestKey, intent.reservationId);
+  store.occupiedTotal += intent.occupied;
+  store.occupiedByShot.set(intent.shotId, (store.occupiedByShot.get(intent.shotId) ?? 0) + intent.occupied);
+  return { status: "reserved", reservation: intent, duplicate: false, sent: 1 };
+}
+
+/** 结算意图：明确未下单才释放占用；已提交保持占用；超时/状态未知转核对（不自动重试）。 */
+export function settleMediaBudgetIntent(input: { workspace: string; reservationId: string; outcome: "notSubmitted" | "submitted" | "unknown" }): { ok: boolean; status?: MediaBudgetIntentStatus; released: boolean; reconcileRequired: boolean; code?: string } {
+  const store = budgetIntentStore(input.workspace);
+  const intent = store.reservations.get(input.reservationId);
+  if (!intent) return { ok: false, released: false, reconcileRequired: false, code: "MEDIA_BUDGET_INTENT_MISSING" };
+  if (input.outcome === "notSubmitted") {
+    // 只有明确未下单才释放占用；已提交/已核对的记录不能借此退回预算。
+    if (intent.status === "reserved") {
+      intent.status = "released";
+      intent.occupied = 0;
+      // 明确未下单：释放后同请求号可重新发起一次新的意图。
+      store.byRequest.delete(`${intent.shotId}\u0000${intent.requestId}`);
+      recalcOccupancy(store);
+      return { ok: true, status: "released", released: true, reconcileRequired: false };
+    }
+    return { ok: false, status: intent.status, released: false, reconcileRequired: intent.status === "reconcileRequired", code: "MEDIA_BUDGET_INTENT_NOT_RELEASABLE" };
+  }
+  if (input.outcome === "submitted") {
+    intent.status = "submitted";
+    return { ok: true, status: "submitted", released: false, reconcileRequired: false };
+  }
+  // 超时/响应未知：保持占用并转核对，绝不自动重发或释放预算。
+  intent.status = "reconcileRequired";
+  return { ok: true, status: "reconcileRequired", released: false, reconcileRequired: true };
+}
+
+/** 状态未知（超时）的意图只能人工核对：自动重试发送 0 次，不重复扣费。 */
+export function retryMediaBudgetIntent(input: { workspace: string; reservationId: string }): { sent: 0; status: MediaBudgetIntentStatus; code?: string; message: string } {
+  const store = budgetIntentStore(input.workspace);
+  const intent = store.reservations.get(input.reservationId);
+  if (!intent) return { sent: 0, status: "reconcileRequired", code: "MEDIA_BUDGET_INTENT_MISSING", message: "找不到该费用意图，0 次自动重试" };
+  if (intent.status === "reconcileRequired" || intent.status === "submitted") {
+    return { sent: 0, status: intent.status, code: "MEDIA_BUDGET_RECONCILE_REQUIRED", message: "该意图状态未知/已提交，只允许人工核对，不自动重试、不重复扣费" };
+  }
+  return { sent: 0, status: intent.status, code: "MEDIA_BUDGET_RETRY_NOT_NEEDED", message: "该意图未处于待重试状态，自动重试 0 次" };
+}
+
+export function getMediaBudgetIntent(workspace: string, reservationId: string): MediaBudgetIntent | undefined {
+  return budgetIntentStore(workspace).reservations.get(reservationId);
+}
+
+export function mediaBudgetIntentOccupancy(workspace: string, shotId?: string) {
+  const store = budgetIntentStore(workspace);
+  return { total: store.occupiedTotal, ...(shotId !== undefined ? { shot: store.occupiedByShot.get(shotId) ?? 0 } : {}) };
 }

@@ -17,7 +17,11 @@ const mediaExtensionPattern = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|tif?f|heic|h
 export default router.get("/", validateFields({ directory: z.string().min(1).max(4096), path: z.string().max(4096), snapshot: z.enum(["true"]).optional(), hash: z.enum(["true"]).optional(), maxBytes: z.coerce.number().int().positive().max(20 * 1024 * 1024).optional() }, "query"), async (req, res, next) => {
   const queryPath = req.query.path as string;
   const media = req.query.hash !== "true" && req.query.snapshot !== "true" && mediaExtensionPattern.test(queryPath);
-  const { path } = await u.workspaceFile.resolveWorkspaceFile(req, req.query.directory as string, queryPath, media);
+  // ACT: 允许缺失目标解析，内部记录守卫才不会因为“文件不存在”先抛 404 而泄露 .agent 下是否存在某个文件；
+  // 缺失语义仍由下方 lstat 的 404 保持。
+  const { directory, path } = await u.workspaceFile.resolveWorkspaceFile(req, req.query.directory as string, queryPath, media, true);
+  // ACT: 内部记录（.agent）不对公开读接口开放，媒体直链旁路同样拒绝；错误只说明是内部记录，不暴露内部布局。
+  u.workspaceFile.assertPublicWorkspacePath(directory, path);
   // ACT: 目标不存在按 404 返回（前端据此区分"新建"与真实故障）；此前 ENOENT 无 status 被统一错误处理映射成 500。
   const file = await lstat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") throw Object.assign(new Error("文件不存在"), { status: 404 });

@@ -43,6 +43,14 @@ export type ProvenanceInput = {
 export type Provenance = {
   shotId?: string;
   inputs: ProvenanceInput[];
+  /** 首帧直接取自上一段已采用视频的最后一帧时记录；普通参考图与生成关键帧不带此字段。 */
+  continuation?: {
+    fromShotId: string;
+    fromVideoNodeId: string;
+    fromVideoVersion: number;
+    atSeconds: number;
+    sha256: string;
+  };
 };
 
 export function newLineageId() {

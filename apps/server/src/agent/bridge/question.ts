@@ -4,13 +4,14 @@ import type {
   QuestionAnswer, QuestionContext, QuestionRequest,
 } from "@easyvideogen/tools-scaffold/runtime";
 import type { AgentEvent } from "@/agent/runtime/types";
-import { hasPendingAgentInput, isAutoAuthorizationCurrent, type AgentRunControl } from "@/agent/runtime/control";
+import { hasPendingAgentInput, isAgentRunControlActive, isAutoAuthorizationCurrent, onAgentRunUnattendedChange, type AgentRunControl } from "@/agent/runtime/control";
 import conf from "@/utils/conf";
 
 type QuestionSend = (event: Extract<AgentEvent, { type: "question" | "notice" | "warning" }>) => void;
 
 type PendingQuestion = {
   cwd: string;
+  scope: string;
   request: QuestionRequest;
   level: AskUserLevel;
   options: AskUserOption[];
@@ -78,6 +79,10 @@ function validateQuestion(request: QuestionRequest, level: AskUserLevel, options
   }
   if (level === "choice" && request.fields?.length) {
     throw questionError("ASK_USER_INVALID_CHOICE_OPTIONS", "choice 级提问不能改用 fields，请提供顶层 options");
+  }
+  // ACT: choice 没有合法 defaultValue 时无法在无人值守下可靠代答，也不能静默取首项伪装用户选择；明确拒绝促使调用方重试。
+  if (level === "choice" && request.defaultValue === undefined) {
+    throw questionError("ASK_USER_INVALID_DEFAULT", "choice 级提问必须提供 defaultValue（取 options 中某个 value）；缺少默认项时无人值守无法可靠代答，请补充 defaultValue 后重新询问");
   }
   if (level === "confirm" && (request.options !== undefined || request.fields?.length)) {
     throw questionError("ASK_USER_INVALID_CONFIRM_OPTIONS", "confirm 级使用卡片自带的确认/取消，不能提供 options 或 fields");
@@ -202,12 +207,57 @@ function resolveQuestionRecord(scope: string, requestId: string, callId: string,
   return true;
 }
 
+type UnattendedAutoAuthorization = { unattendedRunId: string; unattendedControlRevision: number };
+
+// ACT: 无人值守自动代答只认两类显式依据：choice 的合法 defaultValue 与 confirm 的 unattendedAllowed；
+// ask() 与运行中结算已挂起提问共用这一处判定，避免两处规则漂移，也不把未声明的确认当成授权。
+function unattendedAutoAnswer(level: AskUserLevel, request: QuestionRequest, options: AskUserOption[], authorization: UnattendedAutoAuthorization): { result?: QuestionAnswer; autoChoice?: AskUserOption } {
+  if (level === "choice" && request.defaultValue !== undefined) {
+    const option = options.find(item => item.value === request.defaultValue);
+    if (option) {
+      return {
+        autoChoice: option,
+        result: {
+          answer: option.label,
+          resolution: { answered: true, value: option.value, by: "auto", level: "choice", ...authorization },
+        } satisfies QuestionAnswer,
+      };
+    }
+  } else if (level === "confirm" && request.unattendedAllowed === true) {
+    return {
+      result: {
+        answer: "无人值守已自动确认",
+        confirmed: true,
+        resolution: { answered: true, value: "confirm", by: "auto", level: "confirm", ...authorization },
+      } satisfies QuestionAnswer,
+    };
+  }
+  return {};
+}
+
+/**
+ * ACT: 无人值守无法自动代答时，不返回“未回答/已跳过”让人误以为只能等待用户。
+ * 运行时明确把决定交还主 Agent：这不是用户确认，也不是失败；主 Agent 按当前有效要求自主决定并继续。
+ */
+function unattendedDelegatedAnswer(level: AskUserLevel, request: QuestionRequest, authorization: UnattendedAutoAuthorization): QuestionAnswer {
+  const levelHint = level === "confirm"
+    ? "这是一次阶段确认，不是用户授权：请按最新有效用户要求完成自检，满足要求就直接推进，不等待人工确认。"
+    : level === "choice"
+      ? "请按最新有效用户要求自行选择最合适的方案并继续。"
+      : "请按最新有效用户要求自行补全决定并继续；不要停在问题上等待用户回复。";
+  return {
+    answer: `无人值守：运行时没有代替用户回答「${request.title}」，而是把这个决定交还主 Agent。${levelHint}这不是用户确认、不是跳过，也不是失败。只有用户明确要求多个备选方案/版本并授权全部真实制作时，才按用户明确授权的数量和上限建立多个分支并真实制作；仅要求“先给方案”或“只做一个”时不自动制作全部。只有服务端硬阻断、预算或次数上限、授权失效或用户停止时才停下并说明下一步。`,
+    delegatedToAgent: true,
+    resolution: { answered: false, by: "auto", level, decision: "mainAgent", ...authorization },
+  };
+}
+
 export function createQuestionContext(cwd: string, send: QuestionSend, sessionKey?: string | (() => string | undefined), options?: { control?: AgentRunControl }) {
   // ACT: sessionKey 可能是 getter，必须在每次去重时取值，不能在创建上下文时固化。
   const scope = () => questionScope(cwd, sessionKey);
   const activeQuestions = new Set<string>();
   let control = options?.control;
-  let unattendedIncompleteReason: string | undefined;
+  let unattendedDelegatedCount = 0;
   let autoScopeCleared = false;
   let disposed = false;
   // ACT: auto 选择记录挂在共享 control 上，父 Agent 自动选择后子 Agent 仍能识别，不会当成用户显式比例。
@@ -222,19 +272,58 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
       for (const match of value.matchAll(/\d{1,4}:\d{1,4}/g)) control.autoChoiceValues.set(match[0], revision);
     }
   };
+  // ACT: 自动授权统一走活动注册表校验；根注销/被新 run 替换后，旧对象字段仍是 unattended 也不得代答或复用。
+  const unattendedCurrent = () => control?.unattended === true && isAgentRunControlActive(control);
+  // ACT: 运行中打开无人值守必须立即结算已经弹出的确认/选择/阻断卡，不能等超时；按当前 context 的 scope 过滤。
+  // 与 ask() 共用 unattendedAutoAnswer：只有 choice 合法 defaultValue 与 confirm 显式 unattendedAllowed 才自动代答；
+  // 其余卡片统一把决定交还主 Agent，不能永远挂成等待用户，也不能把“跳过”当成停止理由。
+  // auto 授权绑定当前 runId + controlRevision，关闭后由 isAutoAnswerCurrent 作废。
+  const settlePendingUnattended = () => {
+    const current = control;
+    if (!current || !unattendedCurrent()) return;
+    const autoAuthorization = { unattendedRunId: current.runId, unattendedControlRevision: current.controlRevision };
+    for (const [callId, pending] of [...pendingQuestions]) {
+      if (pending.scope !== scope()) continue;
+      const auto = unattendedAutoAnswer(pending.level, pending.request, pending.options, autoAuthorization);
+      if (auto.autoChoice) rememberAutoChoice(auto.autoChoice.value, auto.autoChoice.label);
+      const settled = auto.result ?? unattendedDelegatedAnswer(pending.level, pending.request, autoAuthorization);
+      pending.finish(settled);
+      if (settled.delegatedToAgent) unattendedDelegatedCount += 1;
+      try {
+        send({
+          type: "notice",
+          requestId: pending.explicitRequestId ?? callId,
+          message: settled.delegatedToAgent
+            ? `无人值守把「${pending.request.title}」交还主 Agent 自主决定并继续`
+            : `无人值守已自动${pending.level === "confirm" ? "确认" : "选择"}：${pending.request.title}`,
+        });
+      }
+      catch { /* 连接断开不影响本次结算 */ }
+    }
+  };
+  let unsubscribeControl: (() => void) | undefined;
+  const bindControl = (next: AgentRunControl | undefined) => {
+    unsubscribeControl?.();
+    unsubscribeControl = undefined;
+    control = next;
+    if (control) unsubscribeControl = onAgentRunUnattendedChange(control, unattended => { if (unattended) settlePendingUnattended(); });
+    if (unattendedCurrent()) settlePendingUnattended();
+  };
+  bindControl(options?.control);
   const context: QuestionContext = {
     // ACT: 每次读取实时控制状态；run 启动后由 run 绑定，之后用户可在运行中关闭无人值守。
-    get unattended() { return control?.unattended === true; },
+    get unattended() { return unattendedCurrent(); },
     // ACT: 与预算共用同一判定；user 回答不受 auto 撤销逻辑影响。
     isAutoAnswerCurrent(resolution) {
       return resolution.by !== "auto" || isAutoAuthorizationCurrent(control, resolution);
     },
     isAutoChoiceValue(value) {
       const revision = control?.autoChoiceValues?.get(value.trim());
-      return revision !== undefined && control?.unattended === true && revision === control.controlRevision;
+      return revision !== undefined && unattendedCurrent() && revision === control!.controlRevision;
     },
-    setRunControl(next) { control = next as AgentRunControl | undefined; },
+    setRunControl(next) { bindControl(next as AgentRunControl | undefined); },
     hasPendingInput() { return hasPendingAgentInput(control); },
+    unattendedDelegated() { return unattendedDelegatedCount; },
     async ask(toolCallId, request, signal) {
       if (disposed) throw new Error("提问所属对话已结束");
       signal?.throwIfAborted();
@@ -263,44 +352,29 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
         const record = readQuestionRecord(scope(), explicitRequestId, control);
         if (record && record.fingerprint !== fingerprint) throw questionMismatch(explicitRequestId);
         if (record?.status === "resolved") {
-          if (record.resolution.by === "auto" && record.resolution.answered === false) unattendedIncompleteReason ??= record.result.answer;
           return { ...record.result, code: "ASK_USER_ALREADY_RESOLVED", resolution: record.resolution };
         }
         if (record?.status === "pending") {
           return { answer: "同一提问正在等待回答", skipped: true, code: "ASK_USER_ALREADY_PENDING" };
         }
       }
-      if (control?.unattended === true) {
-        // ACT: auto 只由服务端无人值守模式产生；choice 只认合法 defaultValue，confirm 只认服务端显式标记的常规确认。
-        // 没有可靠答案时明确记为未完成，不取第一项、不解析文案、也不伪造用户回答。
-        // 回答同时绑定 run 与控制代次，消费方用 isAutoAnswerCurrent 复核后才能用于合同或付费提交。
+      if (unattendedCurrent() && control) {
+        // ACT: 无人值守的默认策略是“自主决策并留痕”：choice 用合法 defaultValue**直接采用推荐项**，
+        // confirm 只自动确认服务端显式声明 unattendedAllowed 的卡（预算/ContextIR 等）；其余问题统一交还主 Agent
+        // 自主决定并继续，不返回“已跳过/未回答”，也不伪造用户确认。
         const autoAuthorization = { unattendedRunId: control.runId, unattendedControlRevision: control.controlRevision };
-        const choice = level === "choice" && request.defaultValue !== undefined
-          ? options.find(option => option.value === request.defaultValue) : undefined;
-        let result: QuestionAnswer;
-        if (choice) {
-          // ACT: 只记录实际选中的选项；未选中的选项说明不算 auto 选择，避免误伤同值显式比例。
-          rememberAutoChoice(choice.value, choice.label);
-          result = {
-            answer: choice.label,
-            resolution: { answered: true, value: choice.value, by: "auto", level: "choice", ...autoAuthorization },
-          };
-        } else if (level === "confirm" && request.unattendedAllowed === true) {
-          result = {
-            answer: "无人值守已自动确认",
-            confirmed: true,
-            resolution: { answered: true, value: "confirm", by: "auto", level: "confirm", ...autoAuthorization },
-          };
-        } else {
-          unattendedIncompleteReason ??= level === "confirm"
-            ? `无人值守未完成：需要用户确认「${request.title}」，该确认没有自动授权范围。`
-            : `无人值守未完成：需要用户${request.freeText ? "补充信息" : "作出选择"}「${request.title}」，没有可靠的默认值。`;
-          result = {
-            answer: unattendedIncompleteReason,
-            skipped: true,
-            reason: "unattended",
-            resolution: { answered: false, by: "auto", level, ...autoAuthorization },
-          };
+        const auto = unattendedAutoAnswer(level, request, options, autoAuthorization);
+        // ACT: 只记录实际选中的选项；未选中的选项说明不算 auto 选择，避免误伤同值显式比例。
+        if (auto.autoChoice) rememberAutoChoice(auto.autoChoice.value, auto.autoChoice.label);
+        const result = auto.result ?? unattendedDelegatedAnswer(level, request, autoAuthorization);
+        if (result.delegatedToAgent) unattendedDelegatedCount += 1;
+        // ACT: 自动决策必须留痕；不能只写 DB。用 notice 让用户回看时知道哪次确认/选择是自动完成的。
+        if (result.delegatedToAgent || level === "confirm" || level === "choice") {
+          try {
+            send({ type: "notice", requestId, message: result.delegatedToAgent
+              ? `无人值守把「${request.title}」交还主 Agent 自主决定并继续`
+              : `无人值守已自动${level === "confirm" ? "确认" : "选择"}：${request.title}` });
+          } catch { /* 连接断开不影响本次结算 */ }
         }
         if (explicitRequestId && result.resolution) {
           recordQuestion(scope(), explicitRequestId, {
@@ -308,7 +382,7 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
             autoRunId: control.runId, autoRevision: control.controlRevision,
           });
         }
-        // ACT: 自动成功由提问卡展示“自动选择/自动确认”；只有未完成需要单独的可读警告。
+        // ACT: 自动成功/交还主 Agent 由工具结果和通知展示，不再写“未回答、已跳过”的警告。
         if (result.skipped) {
           try { send({ type: "warning", message: result.answer, blockId: `unattended:${requestId}` }); }
           catch { /* 连接断开不影响本次结算 */ }
@@ -332,9 +406,12 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
             } else {
               const current = questionRecords.get(`${scope()}\u0000${explicitRequestId}`)?.record;
               if (current?.status === "pending" && current.callId === callId) {
+                const resolution = result.resolution ?? { answered: !result.skipped, by: "user", level };
                 resolveQuestionRecord(scope(), explicitRequestId, callId, {
-                  status: "resolved", callId, fingerprint: current.fingerprint, result,
-                  resolution: result.resolution ?? { answered: !result.skipped, by: "user", level },
+                  status: "resolved", callId, fingerprint: current.fingerprint, result, resolution,
+                  ...(resolution.by === "auto" && resolution.unattendedRunId !== undefined
+                    ? { autoRunId: resolution.unattendedRunId, autoRevision: resolution.unattendedControlRevision }
+                    : {}),
                 });
               }
             }
@@ -351,7 +428,7 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
           finish(unresolvedAnswer(level, request.timeoutBehavior ?? levelTimeoutDefaults[level], request, by));
         };
         pendingQuestions.set(callId, {
-          cwd, request, level, options, explicitRequestId, finish,
+          cwd, scope: scope(), request, level, options, explicitRequestId, finish,
           acknowledge() { clearTimeout(ackTimeout); },
         });
         activeQuestions.add(callId);
@@ -372,9 +449,10 @@ export function createQuestionContext(cwd: string, send: QuestionSend, sessionKe
   };
   return {
     context,
-    unattendedIncomplete: () => unattendedIncompleteReason,
+    unattendedIncomplete: () => undefined,
     dispose() {
       disposed = true;
+      unsubscribeControl?.();
       for (const callId of activeQuestions) pendingQuestions.get(callId)?.finish(new Error("提问所属对话已结束"));
     },
   };

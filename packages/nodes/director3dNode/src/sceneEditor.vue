@@ -113,7 +113,7 @@
               </template>
             </div>
           </el-popover>
-          <el-button :icon="IconPlus" :disabled="!ready" aria-label="添加关键帧" @click="addAnchor">添加关键帧</el-button>
+          <el-button :icon="IconPlus" :disabled="!ready" aria-label="添加取景点" @click="addAnchor">添加取景点</el-button>
           <el-button :icon="IconMovie" :disabled="!ready || !result || exportingVideo" :loading="exportingVideo" aria-label="导出视频节点" @click="emit('exportVideo', sceneAspect)">
             {{ exportingVideo ? `导出视频 ${exportProgress ?? 0}%` : '导出视频节点' }}
           </el-button>
@@ -121,20 +121,20 @@
         <div class="controlHint">WASD 移动 · 空格上升 · Shift 下降 · 滚轮调焦 · 右键记录 · 左键 / Esc 退出取景</div>
         <div class="referenceHeader">
           <span>
-            关键帧
+            取景点
             <small>{{ anchors.length }}</small>
           </span>
           <small>拖动调整顺序</small>
         </div>
         <vue-draggable v-model="anchors" class="referenceList" direction="horizontal" handle=".referenceImage" :animation="150">
           <div v-for="(anchor, index) in anchors" :key="anchor.id" class="referenceItem" :class="{ selected: activeAnchorId === anchor.id }">
-            <button class="referenceImage" type="button" :disabled="!ready" :aria-label="'查看关键帧 ' + (index + 1)" @click="restoreAnchor(anchor)">
+            <button class="referenceImage" type="button" :disabled="!ready" :aria-label="'查看取景点 ' + (index + 1)" @click="restoreAnchor(anchor)">
               <img v-if="anchorPreviews[anchor.id]" :src="anchorPreviews[anchor.id]" alt="" draggable="false" />
               <icon-camera v-else :size="22" />
               <span>{{ String(index + 1).padStart(2, "0") }}</span>
             </button>
-            <el-button class="removeReference" :icon="IconTrash" text circle :aria-label="'删除关键帧 ' + (index + 1)" @click="removeAnchor(anchor.id)" />
-            <el-button class="exportReference" :icon="IconPhotoPlus" text circle size="small" title="导出画布" :disabled="!ready || !!exportingImage" :loading="exportingImage === anchor.id" :aria-label="'导出关键帧 ' + (index + 1) + ' 到画布'" @click="emit('exportImage', anchor, sceneAspect, anchor.time ?? currentTime)" />
+            <el-button class="removeReference" :icon="IconTrash" text circle :aria-label="'删除取景点 ' + (index + 1)" @click="removeAnchor(anchor.id)" />
+            <el-button class="exportReference" :icon="IconPhotoPlus" text circle size="small" title="导出画布" :disabled="!ready || !!exportingImage" :loading="exportingImage === anchor.id" :aria-label="'导出取景点 ' + (index + 1) + ' 到画布'" @click="emit('exportImage', anchor, sceneAspect, anchor.time ?? currentTime)" />
           </div>
         </vue-draggable>
       </section>
@@ -146,13 +146,18 @@
         :plans="plans"
         :selectedPlanId="selectedPlanId"
         :tasks="tasks"
+        :draft="draft"
         :initializing="addingMannequin || !scene.objectList.length && tasks.some((task) => !task.error)"
         @selectPlan="selectPlan"
         :models="models"
         :modelsLoading="modelsLoading"
         @loadModels="emit('loadModels')"
         @send="emit('generate')"
-        @editInstruction="emit('editInstruction', $event)">
+        @editInstruction="emit('editInstruction', $event)"
+        @viewDraft="emit('viewDraft')"
+        @takeOverDraft="emit('takeOverDraft')"
+        @confirmDraft="emit('confirmDraft')"
+        @discardDraft="emit('discardDraft')">
         <template #input><slot name="input" /></template>
       </directorPanel>
     </div>
@@ -174,11 +179,24 @@ import type { SceneRuntime } from "threejson/core";
 import type { NodeAiModel } from "@easyvideogen/nodes-scaffold/runtime";
 import { applyLighting, applySceneSettings, captureCamera, createStage, disposeStage, type LightingSettings, type SceneDocument, type SceneSettings } from "./scene";
 import { anchorSchema, applyCamera, prepareMotion, sampleMotion, type CameraAnchor } from "./motion";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import { prepareSceneAnimation, type DirectorPlan, type DirectorPlanItem, type DirectorGeneration } from "./sceneAnimation";
+
+type DirectorDraftView = {
+  draftId: string;
+  draftVersion?: number;
+  planId?: string;
+  previewId?: string;
+  previewHash?: string;
+  changedPaths?: string[];
+  previewStale?: boolean;
+  takenOver?: boolean;
+};
 
 const props = defineProps<{
   scene: SceneDocument;
   result?: DirectorPlan;
+  draft?: DirectorDraftView;
   plans: DirectorPlanItem[];
   selectedPlanId: string;
   tasks: DirectorGeneration[];
@@ -189,7 +207,7 @@ const props = defineProps<{
   exportingImage: string;
   exportProgress?: number;
 }>();
-const emit = defineEmits<{ editInstruction: [value: string]; selectPlan: [id: string]; generate: []; loadModels: []; close: []; addMannequin: []; exportVideo: [aspect: number]; exportImage: [anchor: CameraAnchor, aspect: number, time: number] }>();
+const emit = defineEmits<{ editInstruction: [value: string]; selectPlan: [id: string]; generate: []; loadModels: []; close: []; addMannequin: []; exportVideo: [aspect: number]; exportImage: [anchor: CameraAnchor, aspect: number, time: number]; viewDraft: []; takeOverDraft: []; confirmDraft: []; discardDraft: [] }>();
 const anchors = defineModel<CameraAnchor[]>("anchors", { default: () => [] });
 const lighting = defineModel<LightingSettings>("lighting", { required: true });
 const sceneSettings = defineModel<SceneSettings>("sceneSettings", { required: true });
@@ -282,7 +300,7 @@ async function loadScene() {
   } catch (error) {
     if (!disposed && version === loadVersion) {
       releaseStage();
-      ElMessage.error(error instanceof Error ? error.message : "场景载入失败");
+      ElMessage.warning(userFacingErrorMessage(error, "场景载入失败"));
     }
   }
 }
@@ -346,7 +364,7 @@ async function toggleControl() {
   try {
     await canvas.value.requestPointerLock();
   } catch (error) {
-    if (!disposed) ElMessage.error(error instanceof Error ? error.message : "无法进入第一人称取景");
+    if (!disposed) ElMessage.warning(userFacingErrorMessage(error, "无法进入第一人称取景"));
   }
 }
 function exitControl() {
@@ -470,7 +488,7 @@ watch(() => [lightingDraft.value.azimuth, lightingDraft.value.elevation], ([azim
 });
 function addAnchor() {
   if (!ready.value || !runtime) return;
-  if (anchors.value.length >= 100) return void ElMessage.warning("最多记录 100 个关键帧");
+  if (anchors.value.length >= 100) return void ElMessage.warning("最多记录 100 个取景点");
   pausePlayback();
   const anchor = anchorSchema.parse({ ...captureCamera(runtime), time: currentTime.value });
   anchorPreviews.value[anchor.id] = captureThumbnail();
@@ -521,13 +539,14 @@ watch(
     try {
       setAnimation();
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : "动画载入失败");
+      ElMessage.warning(userFacingErrorMessage(error, "动画载入失败"));
     }
   },
   { flush: "post" }
 );
 onMounted(() => {
-  anchors.value = anchors.value.map((anchor) => anchorSchema.parse(anchor));
+  // ACT: 归一化取景时保留所属方案，避免面板挂载后丢失归属。
+  anchors.value = anchors.value.map((anchor) => ({ ...anchorSchema.parse(anchor), ...(typeof (anchor as unknown as { planId?: unknown }).planId === "string" ? { planId: (anchor as unknown as { planId: string }).planId } : {}) }));
   emit("loadModels");
   window.addEventListener("blur", blurEditor);
   document.addEventListener("visibilitychange", blurEditor);

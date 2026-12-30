@@ -28,7 +28,7 @@
           <el-button :icon="IconCopy" :disabled="installing" @click="copyPrompt">复制提示词给其他 AI</el-button>
         </div>
         <el-text v-if="!modelChoices.length" class="fieldHint" type="info" size="small">请先在文本模型设置中配置模型。</el-text>
-        <el-alert v-if="lastError" class="fieldError" :title="lastError" type="error" :closable="false" showIcon />
+        <el-alert v-if="lastError" class="fieldError" :title="lastError" type="warning" :closable="false" showIcon />
         <div v-if="artifact" class="artifactPreview">
           <div class="previewHeader">
             <strong>{{ artifact.fileName }}</strong>
@@ -36,7 +36,7 @@
           </div>
           <el-input :modelValue="artifact.source" type="textarea" readonly resize="none" dir="ltr" :spellcheck="false" aria-label="生成产物预览" />
         </div>
-        <el-alert v-if="installError" class="fieldError" :title="installError" type="error" :closable="false" showIcon />
+        <el-alert v-if="installError" class="fieldError" :title="installError" type="warning" :closable="false" showIcon />
       </div>
     </el-scrollbar>
     <template #footer>
@@ -56,7 +56,7 @@
     placeholder="补充说明，或直接发送预填内容">
     <template #tool="{ tool }">
       <div v-if="tool.name === 'submitPlugin'" class="submissionStatus" role="status">
-        <el-text :type="tool.status === 'error' ? 'danger' : 'info'">{{ tool.status === "running" ? "正在预校验插件产物…" : tool.status === "success" ? "插件产物通过预校验，可在右侧预览" : tool.result || "提交已中断" }}</el-text>
+        <el-text :type="tool.status === 'error' ? 'warning' : 'info'">{{ tool.status === "running" ? "正在预校验插件产物…" : tool.status === "success" ? "插件产物通过预校验，可在右侧预览" : tool.result || "提交已中断" }}</el-text>
       </div>
     </template>
     <template #aside="{ busy }">
@@ -65,7 +65,7 @@
           <strong>{{ targetLabel }}生成产物</strong>
           <el-tag v-if="artifact" type="success" size="small">校验通过</el-tag>
         </div>
-        <el-alert v-if="lastError" :title="lastError" type="error" :closable="false" showIcon />
+        <el-alert v-if="lastError" :title="lastError" type="warning" :closable="false" showIcon />
         <el-input
           v-if="artifact"
           :modelValue="artifact.source"
@@ -238,7 +238,7 @@ async function copyPrompt() {
     await writeClipboardText(pluginConvertPrompt);
     ElMessage.success("提示词已复制，发给其他 AI 后按说明生成产物");
   } catch {
-    ElMessage.error("复制失败，请重试");
+    ElMessage.warning("复制失败，请重试");
   }
 }
 
@@ -251,7 +251,7 @@ async function confirmInstall() {
     const file = new File([current.source], current.fileName, { type: "text/plain;charset=utf-8" });
     const name = await installPluginFile(current.type, file);
     const notice = importPolicyMessage(await applyImportPolicy(current.type, name, "ai"));
-    if (notice.type === "error") ElMessage.error(notice.text);
+    if (notice.type === "error") ElMessage.warning(notice.text);
     else if (notice.type === "warning") ElMessage.warning(notice.text);
     else ElMessage.success(notice.text);
     emit("installed");

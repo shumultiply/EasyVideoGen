@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+// ACT: 读取与大小检查都走统一文件层，不直接引原生 fs。
+import { readFile, stat } from "@easyvideogen/file";
 import { basename, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";

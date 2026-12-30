@@ -15,6 +15,9 @@ import type { WorkbenchState, WorkbenchTask } from "./types";
 const tickIntervalMs = 15_000;
 const maxReportBytes = 200 * 1024;
 const historyRounds = 3;
+// ACT: 报告生成有独立超时，避免 pause/stop 之外模型长时间无响应把 busy 永久占住；
+// 可用环境变量在验收集成时缩短，生产默认 5 分钟。
+const reportTimeoutMs = Number(process.env.EASYVIDEOGEN_WORKBENCH_REPORT_TIMEOUT_MS) || 5 * 60_000;
 
 export type Phase = WorkbenchState["phase"];
 
@@ -28,6 +31,8 @@ interface RunRecord {
   startedAt: string;
   /** 本次轮次发现的中断区间（应用未运行） */
   gap: { from: string; to: string } | null;
+  /** pause/stop 取消正在进行的采集或模型调用；每轮独立，不能复用上一轮。 */
+  controller: AbortController;
 }
 
 let busy: RunRecord | null = null;
@@ -107,7 +112,20 @@ async function recentSummaries(run: RunRecord) {
 
 async function generateReport(run: RunRecord, evidence: Evidence) {
   const context = buildReportContext(run.task, evidence, await recentSummaries(run));
-  const text = await runWorkbenchAgentRun(run.directory, run.task, context.prompt, new AbortController().signal);
+  // ACT: 报告超时与轮次取消是两个独立来源；即使模型调用忽略 abort，也通过 race 在超时/取消时立即返回。
+  const timeout = AbortSignal.timeout(reportTimeoutMs);
+  const signal = AbortSignal.any([run.controller.signal, timeout]);
+  const pending = runWorkbenchAgentRun(run.directory, run.task, context.prompt, signal);
+  // ACT: 被 race 放弃的模型调用仍需消费其拒绝，避免未处理的 Promise 拒绝。
+  pending.catch(() => {});
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const abort = () => reject(run.controller.signal.aborted
+      ? run.controller.signal.reason ?? new Error("轮次已取消")
+      : new Error(`报告生成超时（超过 ${reportTimeoutMs < 60_000 ? `${reportTimeoutMs / 1000} 秒` : `${Math.round(reportTimeoutMs / 60000)} 分钟`}）`));
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  const text = await Promise.race([pending, aborted]);
   if (!text.trim()) throw new Error("模型返回了空报告");
   if (Buffer.byteLength(text) > maxReportBytes) throw new Error("模型报告超过 200 KB 上限");
   await writeAtomic(join(runDirectory(run.directory, run.taskId, run.runId), "report.open.md"), text);
@@ -121,7 +139,7 @@ async function generateReport(run: RunRecord, evidence: Evidence) {
  */
 async function commitTerminal(
   run: RunRecord,
-  result: Exclude<WorkbenchState["lastResult"], "interrupted" | null>,
+  result: Exclude<WorkbenchState["lastResult"], null>,
   evidence: Evidence | undefined,
   publishBody: string | undefined,
   visibleTargets: number,
@@ -129,7 +147,7 @@ async function commitTerminal(
 ) {
   const finishedAt = new Date().toISOString();
   const coverage = evidence ? coverageOf(evidence) : "failed";
-  const published = publishBody !== undefined && result !== "failed";
+  const published = publishBody !== undefined && result !== "failed" && result !== "interrupted";
   if (published && evidence) {
     await writeAtomic(join(runDirectory(run.directory, run.taskId, run.runId), "report.md"), composeReport({
       result, evidence, lastSuccessAt: run.state.lastSuccessAt, gap: run.gap, visibleTargets, totalTargets: evidence.targets.length,
@@ -141,7 +159,7 @@ async function commitTerminal(
     const baselines = evidence ? advanceBaselines(state, evidence) : state.baselines;
     return {
       task,
-      // ACT: partial 表示「有的目标失败」，但本轮确实采集并发布了；只有 failed/interrupted 才累计失败次数，
+      // ACT: partial 表示「有的目标失败」，但本轮确实采集并发布了；只有 failed 才累计失败次数，
       // 否则长网页每轮都截断就会在 3 轮后被自动暂停。
       state: {
         ...state,
@@ -152,7 +170,8 @@ async function commitTerminal(
         lastSuccessAt: result === "success" ? finishedAt : state.lastSuccessAt,
         nextRunAt: roundEnd(task.schedule.intervalMinutes),
         runCount: state.runCount + 1,
-        consecutiveFailures: result === "success" || result === "partial" ? 0 : state.consecutiveFailures + 1,
+        // ACT: 用户暂停/服务停止造成的 interrupted 不累计失败次数，避免反复暂停后任务被自动停用。
+        consecutiveFailures: result === "success" || result === "partial" || result === "interrupted" ? 0 : state.consecutiveFailures + 1,
         coverageQuality: coverage,
         baselines,
       },
@@ -182,6 +201,8 @@ async function settleTask(run: RunRecord) {
 }
 
 async function runRound(run: RunRecord) {
+  const signal = run.controller.signal;
+  signal.throwIfAborted();
   const root = runDirectory(run.directory, run.taskId, run.runId);
   let evidence = run.phase === "reporting" || run.phase === "publishing" ? await readEvidence(run) : undefined;
   if (!evidence) {
@@ -189,10 +210,14 @@ async function runRound(run: RunRecord) {
     await rm(root, { recursive: true, force: true });
     await mkdir(root, { recursive: true });
     await setPhase(run, "collecting");
-    evidence = await collect(await webFetcher(), run.task, run.state, run.runId);
-    await writeAtomic(join(root, "evidence.json"), JSON.stringify(evidence, null, 2));
+    evidence = await collect(await webFetcher(signal), run.task, run.state, run.runId, signal);
+    signal.throwIfAborted();
+    // ACT: 先推进阶段再落证据：setPhase 在任务临界区内校验 state.currentRunId 仍是本轮（代次），
+    // 被取代/晚到的采集结果在这里丢弃，不会写 evidence.json 或后续 report/状态。
     await setPhase(run, "reporting");
+    await writeAtomic(join(root, "evidence.json"), JSON.stringify(evidence, null, 2));
   }
+  signal.throwIfAborted();
   const result = roundResult(evidence);
   // publishing 恢复：指针已指向该轮则完成，否则重做发布（复用已落盘的草稿）
   const published = run.state.latestPublishedRunId === run.runId;
@@ -204,7 +229,8 @@ async function runRound(run: RunRecord) {
       return;
     }
     const generated = await generateReport(run, evidence).catch(async error => {
-      // 报告失败：整轮 failed，指针不动，但采集基线照常推进
+      // ACT: pause/stop 取消交给 execute 记 interrupted；普通报告失败才整轮 failed（指针不动，采集基线照常推进）。
+      if (run.controller.signal.aborted) throw error;
       await commitTerminal(run, "failed", evidence, undefined, 0, error instanceof Error ? error.message : "报告生成失败");
       await settleTask(run);
       return undefined;
@@ -233,11 +259,12 @@ async function runRound(run: RunRecord) {
  * 采集用的 web_fetch：运行期从已安装工具装载，复用其公开地址与重定向校验。
  * 工具缺失时整轮按失败处理，不退回直连 fetch。
  */
-async function webFetcher(): Promise<WebFetcher> {
+async function webFetcher(signal: AbortSignal): Promise<WebFetcher> {
   const { plugin, metadata } = await loadTool("webFetch");
   const [tool] = await plugin.createTools({ config: validateToolConfig(plugin, getToolConfig(metadata)) } as never);
   if (!tool) throw new Error("web_fetch 工具未提供执行器");
-  return url => tool.execute("workbench", { url }, AbortSignal.timeout(30_000), undefined, {} as never) as ReturnType<WebFetcher>;
+  // ACT: 每个目标保留单次 30 秒上限，同时受本轮取消信号约束；暂停后剩余目标立即失败而不是继续请求。
+  return url => tool.execute("workbench", { url }, AbortSignal.any([signal, AbortSignal.timeout(30_000)]), undefined, {} as never) as ReturnType<WebFetcher>;
 }
 
 function deadlinePassed(task: WorkbenchTask) {
@@ -274,6 +301,7 @@ async function claim(directory: string, taskId: string, options: { manual: boole
       directory, taskId, runId, task, state, phase: options.recovering ? state.phase : "collecting",
       startedAt: state.nextRunAt,
       gap: !options.manual && overdue > task.schedule.intervalMinutes * 3 * 60_000 ? { from: state.nextRunAt, to: new Date().toISOString() } : null,
+      controller: new AbortController(),
     };
     busy = run;
     const root = runDirectory(directory, taskId, runId);
@@ -324,11 +352,24 @@ async function execute(run: RunRecord) {
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code !== "SUPERSEDED") {
-      console.error("[workbench] 轮次异常", error);
-      await commitTerminal(run, "failed", await readEvidence(run), undefined, 0, error instanceof Error ? error.message : "轮次异常").catch(() => {});
+      if (run.controller.signal.aborted) {
+        // ACT: pause/stop 取消不是失败：记录 interrupted 并保留采集证据，不计连续失败次数。
+        const reason = run.controller.signal.reason;
+        const message = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "轮次已取消";
+        console.warn(`[workbench] 轮次 ${run.runId} 已取消（cancelled）：${message}`);
+        await commitTerminal(run, "interrupted", await readEvidence(run), undefined, 0, message).catch(() => {});
+      } else if (code === "COLLECT_TIMEOUT") {
+        // ACT: 采集硬超时（底层 fetch 不响应 abort）按失败终态收尾，busy 随后在 finally 释放，下一轮可正常恢复。
+        const message = error instanceof Error ? error.message : "采集超时";
+        console.warn(`[workbench] 轮次 ${run.runId} 采集超时（timeout）：${message}`);
+        await commitTerminal(run, "failed", await readEvidence(run), undefined, 0, message).catch(() => {});
+      } else {
+        console.error("[workbench] 轮次异常", error);
+        await commitTerminal(run, "failed", await readEvidence(run), undefined, 0, error instanceof Error ? error.message : "轮次异常").catch(() => {});
+      }
     }
   } finally {
-    busy = null;
+    if (busy === run) busy = null;
   }
 }
 
@@ -363,10 +404,19 @@ export async function start() {
   await tick().catch(error => console.error("[workbench] 首次 tick 失败", error));
 }
 
+/** 取消正在进行的轮次（pause 与进程停止共用）；busy 在本轮 execute 收尾时释放。 */
+export function abortTask(directory: string, taskId: string, reason: string) {
+  if (busy?.directory !== directory || busy.taskId !== taskId) return false;
+  busy.controller.abort(new Error(reason));
+  return true;
+}
+
 export function stop() {
   stopping = true;
   if (timer) clearInterval(timer);
   timer = undefined;
+  // ACT: 进程停止时取消进行中的模型调用与采集，让宿主能尽快退出而不是等待默认超时。
+  busy?.controller.abort(new Error("服务正在停止，已取消正在进行的轮次"));
 }
 
 export async function readTaskSafe(directory: string, taskId: string) {

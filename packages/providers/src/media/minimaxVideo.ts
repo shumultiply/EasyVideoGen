@@ -12,6 +12,14 @@ const baseUrl = "https://api.minimax.cn";
 const pollInterval = 5000;
 const taskTimeout = 15 * 60 * 1000;
 
+function retryAfterMsOf(response: Response) {
+  const value = response.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 const successStates = new Set(["succeeded", "success", "succeed", "completed", "complete", "finished", "done"]);
 const failureStates = new Set(["failed", "failure", "error", "cancelled", "canceled", "expired", "timeout", "timedout", "rejected"]);
 
@@ -42,14 +50,43 @@ function extractUrl(input?: MediaInput): string {
   return "";
 }
 
-type ReferencedVideoRequest = VideoRequest & {
+export type ReferencedVideoRequest = VideoRequest & {
   referenceOrder?: ({ type: "image" | "video" | "audio"; index: number; subjectId?: string } | { type: "firstFrame" | "lastFrame" | "text" })[];
 };
 
-function minimaxPrompt(request: ReferencedVideoRequest) {
-  const imageReferences = (request.referenceOrder ?? []).filter(reference => reference.type === "image");
-  const legacySingleImage = Array.isArray(request.mode) && request.images?.length === 1 && imageReferences.length === 1;
-  return request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, value: string) => {
+/**
+ * ACT: 转换后的最终正文再按本次真实提交的槽位校验一次：只有 referenceOrder 声明了 subjectId 的图片槽位
+ * 才能写成 <Subject N>，场景/产品/首尾帧/视频/音频槽位不能冒充角色；<Picture N>/<Video N>/<Audio N>
+ * 也必须指向真实存在的素材。手写字面量 <Subject N> 不能借 {{ref N}} 转换绕过角色槽位。
+ */
+function assertMinimaxPromptSlots(prompt: string, request: ReferencedVideoRequest) {
+  const order = request.referenceOrder ?? [];
+  // ACT: 没有 referenceOrder 时没有任何槽位映射可供核对，字面量标记由工具层最终正文校验负责。
+  if (!order.length) return;
+  const subjectSlots = new Set(order.flatMap(reference => reference.type === "image" && reference.subjectId ? [reference.index + 1] : []));
+  for (const match of prompt.matchAll(/<Subject (\d+)>/g)) {
+    if (!subjectSlots.has(Number(match[1]))) {
+      throw new Error(`最终 Prompt 的 <Subject ${match[1]}> 没有对应的角色参考槽位（场景/产品/首尾帧/视频/音频不能占角色槽位），请重新选择人物参考图或重新编译正文`);
+    }
+  }
+  const pictureSlots = new Set(order.flatMap(reference => reference.type === "image" ? [reference.index + 1] : []));
+  for (const match of prompt.matchAll(/<Picture (\d+)>/g)) {
+    const number = Number(match[1]);
+    if (number === 1 && request.firstFrame) continue;
+    if (!pictureSlots.has(number)) throw new Error(`最终 Prompt 声明了不存在的图片槽位 <Picture ${match[1]}>，请重新选择参考素材`);
+  }
+  const videoSlots = new Set(order.flatMap(reference => reference.type === "video" ? [reference.index + 1] : []));
+  for (const match of prompt.matchAll(/<Video (\d+)>/g)) {
+    if (!videoSlots.has(Number(match[1]))) throw new Error(`最终 Prompt 声明了不存在的视频槽位 <Video ${match[1]}>，请重新选择参考视频`);
+  }
+  const audioSlots = new Set(order.flatMap(reference => reference.type === "audio" ? [reference.index + 1] : []));
+  for (const match of prompt.matchAll(/<Audio (\d+)>/g)) {
+    if (!audioSlots.has(Number(match[1]))) throw new Error(`最终 Prompt 声明了不存在的音频槽位 <Audio ${match[1]}>，请重新选择参考音频`);
+  }
+}
+
+export function minimaxPrompt(request: ReferencedVideoRequest) {
+  const prompt = request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, value: string) => {
     const number = Number(value);
     const reference = request.referenceOrder?.[number - 1];
     if (!reference) throw new Error(`引用标记 ${marker} 缺少素材映射，请更新视频节点或提供 referenceOrder`);
@@ -63,11 +100,13 @@ function minimaxPrompt(request: ReferencedVideoRequest) {
       throw new Error(`引用标记 ${marker} 对应的素材未提交，请重新选择引用`);
     }
     // ACT: <Subject N> 只来自角色 reference_image 的稳定 subjectId；场景/产品图用 <Picture N>，
-    // 首尾帧、视频和音频不占角色槽位。只有遗留单角色单图允许安全回退到 <Subject 1>。
+    // 首尾帧、视频和音频不占角色槽位。不得按图片数量或数组位置推断人物身份。
     if (reference.type === "video") return `<Video ${reference.index + 1}>`;
     if (reference.type === "audio") return `<Audio ${reference.index + 1}>`;
-    return reference.subjectId || legacySingleImage ? `<Subject ${reference.index + 1}>` : `<Picture ${reference.index + 1}>`;
+    return reference.subjectId ? `<Subject ${reference.index + 1}>` : `<Picture ${reference.index + 1}>`;
   });
+  assertMinimaxPromptSlots(prompt, request);
+  return prompt;
 }
 
 function buildV2Content(request: VideoRequest, prompt: string): Record<string, unknown>[] {
@@ -147,8 +186,8 @@ async function runContextIr(ctx: ProviderContext<ProviderConfig<typeof rules>>, 
         model: request.model,
         content: buildV2Content(request, request.prompt),
         duration: request.duration || 5,
-        // ACT: 与后续视频提交使用同一个 request.ratio；新的 Agent ContextIR 路径会在授权前用
-        // validateContextIrRequest 保证 T2VA 必填，旧自动路径保持“失败回落原文”的行为。
+        // ACT: 与后续视频提交使用同一个 request.ratio；Agent 确认的 ContextIR 路径会在授权前用
+        // validateContextIrRequest 保证 T2VA 必填，自动增强路径保持“失败回落原文”的行为。
         ...(request.ratio ? { ratio: request.ratio } : {}),
       }),
       signal,
@@ -216,7 +255,7 @@ async function runContextIr(ctx: ProviderContext<ProviderConfig<typeof rules>>, 
   };
 }
 
-// ACT: 非 Agent 确认路径（手动节点、asset、productShot）的旧行为：自动增强，失败或状态不明时回落原正文。
+// ACT: 非 Agent 确认路径（手动节点、asset、productShot）自动增强，失败或状态不明时回落原正文。
 // 状态不明时也只提交一次视频，不再重试 ContextIR；Agent 剧情镜头必须在宿主确认后走 videoPromptEnhancer。
 async function enhancePromptWithContextIr(ctx: ProviderContext<ProviderConfig<typeof rules>>, request: VideoRequest, apiKey: string, signal: AbortSignal): Promise<string> {
   try {
@@ -253,17 +292,20 @@ export default {
   id: "minimaxVideo",
   label: "MiniMax 视频生成",
   version: "2.2.0",
-  readme: "MiniMax 官方视频接口，V2 支持 H3/H3-Max 文生视频、首尾帧与多模态参考；V1 仅保留图生视频。生成结果链接有效期以官方为准，请及时下载保存。MiniMax API 不暴露视频模型列表，本页使用内置静态能力表，可按需手动补全。配置 contextIr=true 时，H3 视频会在生成前调用独立的 ContextIR 提示词编译，按 token 单独计费；Agent 剧情镜头会先单独确认 ContextIR，再展示其实际返回并锁定的增强正文；取消视频生成不退还已经发生的 ContextIR 费用。",
+  readme: "MiniMax 官方视频接口，V2 支持 H3/H3-Max 文生视频、首尾帧与多模态参考，并支持原生音频（generate_audio 默认开启，可显式关闭）；V1 仅保留图生视频。生成结果链接有效期以官方为准，请及时下载保存。MiniMax API 不暴露视频模型列表，本页使用内置静态能力表，可按需手动补全。配置 contextIr=true 时，H3 视频会在生成前调用独立的 ContextIR 提示词编译，按 token 单独计费；Agent 剧情镜头会先单独确认 ContextIR，再展示其实际返回并锁定的增强正文；取消视频生成不退还已经发生的 ContextIR 费用。",
   rules,
   models: [
+    // 能力核对（H3/H3-Max）：https://platform.minimax.cn/docs/api-reference/video-generation-v2-create.md（2026-12-19）
     {
       id: "MiniMax-H3",
       label: "MiniMax-H3 (全功能 V2)",
       type: "video",
-      adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1, skill: "h3-prompt-writing" },
+      adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1 },
       mode: ["text", "singleImage", "startEndRequired", ["imageReference:9", "videoReference:3", "audioReference:3"]],
+      // ACT: 官方 generate_audio 默认 true、可显式关闭；H3 不再是“无音频”模型。
       audio: "optional",
       ratios: ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+      disabledParams: ["negativePrompt"],
       durationResolutionMap: [
         { duration: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], resolution: ["768P", "2K"] },
       ],
@@ -275,10 +317,11 @@ export default {
       id: "MiniMax-H3-Max",
       label: "MiniMax-H3-Max (极速 V2)",
       type: "video",
-      adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1, skill: "h3-prompt-writing" },
+      adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1 },
       mode: ["text", "singleImage", "startEndRequired", ["imageReference:9", "videoReference:3", "audioReference:3"]],
       audio: "optional",
       ratios: ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+      disabledParams: ["negativePrompt"],
       durationResolutionMap: [
         { duration: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], resolution: ["480P", "768P"] },
       ],
@@ -291,12 +334,13 @@ export default {
       type: "video",
       adapter: { protocol: "minimax.v1", prompt: "minimaxV1", revision: 1 },
       mode: ["text", "singleImage"],
+      audio: false,
       durationResolutionMap: [
         { duration: [6], resolution: ["768P", "1080P"] },
         { duration: [10], resolution: ["768P"] },
       ],
       // ACT: V1 协议只提交首帧、时长与分辨率，比例和音频参数会被静默忽略，需在能力层收敛。
-      disabledParams: ["ratio", "generateAudio"],
+      disabledParams: ["ratio", "generateAudio", "negativePrompt"],
       mismatchPolicy: "clamp",
     },
     {
@@ -305,10 +349,11 @@ export default {
       type: "video",
       adapter: { protocol: "minimax.v1", prompt: "minimaxV1", revision: 1 },
       mode: ["singleImage"],
+      audio: false,
       durationResolutionMap: [
         { duration: [6], resolution: ["720P"] },
       ],
-      disabledParams: ["ratio", "generateAudio"],
+      disabledParams: ["ratio", "generateAudio", "negativePrompt"],
       mismatchPolicy: "clamp",
     },
   ],
@@ -360,6 +405,7 @@ export default {
     const apiKey = this.config.apiKey?.trim();
     if (!apiKey) throw new Error("请填写 MiniMax API Key");
     if (!request.prompt?.trim()) throw new Error("提示词不能为空");
+    if (request.negativePrompt?.trim()) throw new Error("当前 MiniMax 适配器不支持独立负向提示词；请改为正向描述或切换支持负向提示词的模型");
 
     const protocol = protocolOf(request);
     if (!protocol) throw new Error(`MiniMax 模型 ${request.model} 未登记版本化 adapter，已拒绝提交`);
@@ -404,66 +450,71 @@ export default {
         duration: request.duration || 5,
       };
       if (request.ratio) body.ratio = request.ratio;
-      // ACT: H3 官方未核实的 generate_audio / watermark 不盲发；需要时先核对官方字段再补 adapter revision。
+      // ACT: 官方 generate_audio 默认 true；显式发送，保证“有声”是可审计的交付合同。
+      body.generate_audio = request.generateAudio ?? true;
+      // ACT: watermark 尚未提供 UI 开关，不发送；官方默认不加。
     }
 
     const response = await this.tool.fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal });
     if (!response.ok) {
       const detail = this.tool.errorMessage(await response.text());
-      throw new Error(`提交 MiniMax 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
+      const retryAfterMs = retryAfterMsOf(response);
+      throw Object.assign(new Error(`提交 MiniMax 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`), retryAfterMs !== undefined ? { retryAfterMs } : {});
     }
 
     const created = (await response.json()) as { task_id?: string };
     const taskId = created.task_id;
     if (!taskId) throw new Error("MiniMax 未返回任务 ID");
 
-    // ACT: V2 提交成功即返回句柄，由宿主独立轮询并在进程重启后按句柄续查，不重复提交计费任务。
-    if (!isV1) return { providerJobId: taskId };
-
-    // ACT: V1 查询只给 file_id、需二次 files/retrieve 换下载地址，平台也不提供可续查的外部句柄，故维持供应商内部轮询。
-    const queryUrl = `${baseUrl}/v1/query/video_generation?task_id=${encodeURIComponent(taskId)}`;
-
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < taskTimeout) {
-      await wait(pollInterval, signal);
-      signal.throwIfAborted();
-
-      const query = await this.tool.fetch(queryUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal });
-      if (!query.ok) continue;
-
-      const payload = (await query.json()) as Record<string, unknown>;
-      if (state(payload.status) === "failure") {
-        throw new Error(`MiniMax 生成失败${this.tool.errorMessage(payload.base_resp) ? `：${this.tool.errorMessage(payload.base_resp)}` : ""}`);
-      }
-
-      const fileId = typeof payload.file_id === "string" ? payload.file_id : "";
-      if (!fileId) continue;
-      const retrieveUrl = `${baseUrl}/v1/files/retrieve?file_id=${encodeURIComponent(fileId)}`;
-      const file = await this.tool.fetch(retrieveUrl, { headers: { Authorization: `Bearer ${apiKey}` }, signal });
-      if (file.ok) {
-        const data = (await file.json()) as { file?: { download_url?: string } };
-        if (data.file?.download_url) return [{ mediaType: "video", type: "url", url: data.file.download_url }];
-      }
-      // ACT: 换链失败时沿用 retrieve 地址，与原有行为一致，由下载层报出真实 HTTP 错误。
-      return [{ mediaType: "video", type: "url", url: retrieveUrl }];
-    }
-    throw new Error("MiniMax 生成超时，请稍后前往官网查看结果");
+    // ACT: V1/V2 提交成功都立即返回句柄，由宿主独立轮询并在进程重启后按 providerJobId 续查；
+    // V1 的 task_id 本身可用于 /v1/query/video_generation 查询，不再在适配器内部私有轮询。
+    return { providerJobId: String(taskId) };
   },
 
-  // ACT: 只读查询 V2 任务；V1 的查询语义不同且不产生句柄，宿主不会用它轮询 V1，这里直接拒绝避免误用。
   async getJob(this: ProviderContext<ProviderConfig<typeof rules>>, request: ProviderJobRequest): Promise<ProviderJobResult> {
     this.signal?.throwIfAborted();
     const apiKey = this.config.apiKey?.trim();
     if (!apiKey) throw new Error("请填写 MiniMax API Key");
-    if (protocolOf(request) === "minimax.v1") return { status: "failed", error: "MiniMax V1 任务不返回查询句柄，请重新提交生成" };
+    // ACT: V1 的 task_id 可通过官方 query 接口续查；查完 file_id 还要换一次下载地址。
+    if (protocolOf(request) === "minimax.v1") {
+      const queryUrl = `${baseUrl}/v1/query/video_generation?task_id=${encodeURIComponent(request.providerJobId)}`;
+      const query = await this.tool.fetch(queryUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal: this.signal });
+      if (!query.ok) {
+        const detail = this.tool.errorMessage(await query.text());
+        const message = `查询 MiniMax V1 视频任务失败（HTTP ${query.status}）${detail ? `：${detail}` : ""}`;
+        const retryAfterMs = retryAfterMsOf(query);
+        // 查询失败只说明暂未读到原订单，保留句柄继续退避查询。
+        return { status: "attempt_failed", error: message, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+      }
+      const payload = (await query.json()) as Record<string, unknown>;
+      const detail = this.tool.errorMessage(payload.base_resp);
+      if (state(payload.status) === "failure") return { status: "failed", error: `MiniMax V1 生成失败${detail ? `：${detail}` : ""}` };
+      const fileId = typeof payload.file_id === "string" ? payload.file_id : "";
+      if (!fileId) {
+        return state(payload.status) === "success"
+          ? { status: "attempt_failed", error: "MiniMax V1 任务已完成但暂未返回 file_id" }
+          : { status: String(payload.status ?? "").toLowerCase() === "processing" ? "started" : "pending" };
+      }
+      const retrieveUrl = `${baseUrl}/v1/files/retrieve?file_id=${encodeURIComponent(fileId)}`;
+      const file = await this.tool.fetch(retrieveUrl, { headers: { Authorization: `Bearer ${apiKey}` }, signal: this.signal });
+      if (!file.ok) {
+        const fileDetail = this.tool.errorMessage(await file.text());
+        return { status: "attempt_failed", error: `MiniMax V1 换下载地址失败（HTTP ${file.status}）${fileDetail ? `：${fileDetail}` : ""}` };
+      }
+      const data = (await file.json()) as { file?: { download_url?: string } };
+      const downloadUrl = data.file?.download_url;
+      if (!downloadUrl) return { status: "attempt_failed", error: "MiniMax V1 文件记录已完成但暂未返回下载地址" };
+      return { status: "succeeded", assets: [{ mediaType: "video", type: "url", url: downloadUrl }] };
+    }
 
     const queryUrl = `${baseUrl}/v2/query/video_generation/${encodeURIComponent(request.providerJobId)}`;
     const query = await this.tool.fetch(queryUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal: this.signal });
     if (!query.ok) {
       const detail = this.tool.errorMessage(await query.text());
       const message = `查询 MiniMax 视频任务失败（HTTP ${query.status}）${detail ? `：${detail}` : ""}`;
-      // ACT: 限流与 5xx 视为瞬时错误交宿主有界重试；其余 4xx 多为任务不存在或鉴权失败，直接失败。
-      return query.status === 429 || query.status >= 500 ? { status: "attempt_failed", error: message } : { status: "failed", error: message };
+      const retryAfterMs = retryAfterMsOf(query);
+      // 查询 HTTP 错误不是供应商业务失败（包括 404、鉴权/配置错误）；保留原句柄继续核对。
+      return { status: "attempt_failed", error: message, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     }
 
     const payload = (await query.json()) as Record<string, unknown>;

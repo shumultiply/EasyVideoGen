@@ -11,6 +11,13 @@ import { assertSecretEndpointBinding, redactSettings, restoreRedactedSettings } 
 const router = Router();
 let saveQueue = Promise.resolve();
 
+/** ASR（Whisper）配置：路径为空表示回退到环境变量或 PATH；providerPriority 决定多提供方回退顺序。 */
+export const asrSettingsSchema = z.object({
+  whisperBin: z.string().max(4096).optional(),
+  whisperModel: z.string().max(4096).optional(),
+  providerPriority: z.array(z.string().max(128)).max(20).optional(),
+});
+
 export default router.put("/", validateFields({ revision: z.number().int().min(0), settings: z.record(z.string(), z.json()).and(z.object({
   agentSystemPrompt: z.string().max(maxSystemPromptLength, { error: () => t`系统提示词不能超过 ${maxSystemPromptLength} 个字符` }).optional(),
   maxParallel: z.number().int().min(1).max(32).optional(),
@@ -20,11 +27,17 @@ export default router.put("/", validateFields({ revision: z.number().int().min(0
   desktopUpdateSource: z.enum(["official", "github", "custom"]).optional(),
   desktopUpdateCustomUrl: z.string().max(2048).refine(value => !value || u.desktop.isValidUpdateUrl(value),
     "自定义更新源必须是不含账号、查询参数或锚点的 HTTP(S) 地址").optional(),
-  mcp: z.object({ enabled: z.boolean().optional(), token: z.string().optional(), port: z.number().int().min(1).max(65535).optional() }).optional(),
+  asr: asrSettingsSchema.optional(),
+  mcp: z.object({
+    enabled: z.boolean().optional(), token: z.string().optional(), port: z.number().int().min(1).max(65535).optional(),
+    // ACT: 管理令牌由服务端生成；页面保存时原样回传脱敏哨兵，由 restoreRedactedSettings 恢复旧值。
+    managementToken: z.string().optional(),
+  }).optional(),
 })).refine(value => value.desktopUpdateSource !== "custom" || !!value.desktopUpdateCustomUrl, {
   path: ["desktopUpdateCustomUrl"], message: "选择自定义更新源前，请先填写有效地址",
 }) }), async (req, res) => {
-  u.mcpControl.assertAppRequest(req);
+  // ACT: 设置写属于管理操作：独立 Server 模式必须携带页面管理凭证，不能只靠常量自定义头。
+  u.mcpControl.assertManagementRequest(req);
   const { settings, revision } = req.body;
   // ACT: 系统代理读取是异步的；串行保存完整快照，避免较早的请求覆盖较晚的配置。
   const saving = saveQueue.then(async () => {
@@ -40,6 +53,18 @@ export default router.put("/", validateFields({ revision: z.number().int().min(0
     assertSecretEndpointBinding(settings, previousSettings);
     // ACT: GET 只返回脱敏哨兵；保存时用旧值恢复，界面未改动的密钥不会因完整覆盖写回哨兵。
     const restoredSettings = restoreRedactedSettings(settings, previousSettings) as Record<string, unknown>;
+    // ACT: 管理令牌只由服务端生成，保存时保持当前值，避免旧页面/省略字段的保存把管理凭证轮换掉、
+    // 使当前页面 cookie 立即失效。
+    const previousMcp = previousSettings.mcp;
+    const restoredMcp = restoredSettings.mcp;
+    if (restoredMcp && typeof restoredMcp === "object" && !Array.isArray(restoredMcp)) {
+      const currentManagementToken = (previousMcp as { managementToken?: unknown } | undefined)?.managementToken;
+      if (typeof currentManagementToken === "string" && currentManagementToken.length >= 32)
+        (restoredMcp as Record<string, unknown>).managementToken = currentManagementToken;
+    } else if (previousMcp && typeof previousMcp === "object" && !Array.isArray(previousMcp)) {
+      // ACT: 保存体完全不带 mcp 字段时保留旧连接配置与令牌；否则下一次签发会生成新令牌，当前管理 cookie 立即失效。
+      restoredSettings.mcp = { ...(previousMcp as Record<string, unknown>) };
+    }
     const network = restoredSettings.network !== undefined || previousSettings.network !== undefined
       ? await u.network.prepareNetwork(restoredSettings.network) : undefined;
     // ACT: revision 自增与设置写入放在一起；网络准备等前置步骤失败时 revision 不动，客户端用原 revision 重试不会被误判 409。

@@ -47,6 +47,15 @@ const ENDPOINT = "https://maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-
 const REQUEST_TIMEOUT_MS = 590000;
 const ALLOWED_EXTRA_KEYS = ["negative_prompt", "prompt_extend", "prompt_extend_mode", "enable_thinking", "watermark", "seed"];
 
+// ACT: 与其它媒体适配器同一口径解析 Retry-After（秒或 HTTP-date），随提交错误交给宿主退避。
+function retryAfterMsOf(response: Response) {
+  const value = response.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 const MODEL_CAPABILITIES: Record<string, ModelCapability> = {
   "qwen-image-2.0": {
     maxReferenceImages: 3,
@@ -706,7 +715,9 @@ export default {
       const detail = [apiError.code, apiError.message].filter((item) => item).join("：");
       const reason = detail || this.tool.errorMessage(rawText || "HTTP " + response.status);
       // ACT: 空细节不拼冒号，否则宿主按状态码合并上游错误正文的正则无法命中（对齐 aliyunWan 的条件拼接）。
-      throw new Error("图像生成失败（HTTP " + response.status + "）" + (reason ? "：" + reason : ""));
+      // 429/503 等响应带上 Retry-After，宿主按供应商要求退避而不是固定默认值。
+      const retryAfterMs = retryAfterMsOf(response);
+      throw Object.assign(new Error("图像生成失败（HTTP " + response.status + "）" + (reason ? "：" + reason : "")), retryAfterMs !== undefined ? { retryAfterMs } : {});
     }
 
     if (payload === null) {

@@ -7,7 +7,7 @@ A4 is an **internal planning rule** shared by all models. If a character has dif
 When the script / user does not provide a character's appearance, or a scene's lighting and environmental tone are missing, but the visuals of this episode genuinely require them:
 - A “design proposal” may be derived using EasyVideoGen's visual design / color and lighting methods (`visualDesign` / `colorAndLight`) and entered into the identity + appearance anchor or scene lighting for this segment;
 - All proposals must be labeled “design proposal” and are not treated as story facts. Do not use them to add story events, prop origins, character relationships, or world rules;
-- If it does not affect generation for this segment, preserve the original text's level of abstraction and do not force additional design details, following A0.1.5.
+- If it does not affect generation for this segment, preserve the original text's level of abstraction and do not force additional design details.
 
 **Final output mapping, following the A9 template branches:**
 - Seedance 2.0: still explicitly output “Asset identification” before the body of each segment.
@@ -17,10 +17,10 @@ When the script / user does not provide a character's appearance, or a scene's l
 - Other models (A9.5): A4 assets map into the general template's “Materials and references,” “Immutable locks,” and “Timeline.”
 
 **Choose identity references and keyframes by need**
-- A single shot that needs precise composition: generate that shot's keyframe, then use it as the first frame. A character keyframe must still carry the adopted active three-view anchor; when no anchor exists, build and adopt it first. Do not redesign a face from text alone. A pure empty plate needs no character anchor.
-- Whenever a person appears (not only across several shots): confirm the identity anchor once, then choose reference mode according to the model's real capability. When the model does not support reference mode, generate per-shot keyframes and reuse the same identity-anchor text. The anchor may be a full three-view sheet or split single views, chosen by what the supplier actually accepts and the purpose; never force the whole sheet into the video model.
+- A single shot that needs precise composition: generate that shot's keyframe, then use it as the first frame. A character keyframe must still carry the adopted active front-facing character image; when no anchor exists, build and adopt a single front-facing image first. Do not redesign a face from text alone. A pure empty plate needs no character anchor.
+- Whenever a person appears (not only across several shots): confirm the identity anchor once, then choose reference mode according to the model's real capability. When the model does not support reference mode, generate per-shot keyframes and reuse the same identity-anchor text. Use only one front-facing image for the same character. Do not pass multiple angles of the same person. If an old anchor is a multi-angle sheet, regenerate a front-facing image and adopt it first.
 - When both identity and composition must be locked, chain “character reference → shot keyframe → first-frame video”. Identity reference and composition reference are different purposes, not duplicate generations.
-- Continuous action across segments: use the previous segment's real last frame as the next first frame; never pass a planned end state off as the actual end state.
+- Continuous action across segments: when the system-default video workflow allows continuation, use the previous segment's real last frame as the next first frame; never pass a planned end state off as the actual end state.
 - Empty plate: choose a keyframe or direct text-to-video according to whether exact composition matters; an empty plate requires neither a character anchor nor a forced keyframe.
 
 The following format may be used for internal planning:

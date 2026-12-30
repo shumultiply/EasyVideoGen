@@ -11,6 +11,14 @@ const rules = [
 const baseUrl = "https://ark.cn-beijing.volces.com/api/v3";
 const taskTimeout = 20 * 60 * 1000;
 
+function retryAfterMsOf(response: Response) {
+  const value = response.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 const modelLimits: Record<string, { duration: [number, number]; resolutions: string[] }> = {
   "doubao-seedance-2-5-260628": { duration: [4, 30], resolutions: ["480p", "720p", "1080p"] },
   "doubao-seedance-2-0-260128": { duration: [4, 15], resolutions: ["480p", "720p", "1080p", "4k"] },
@@ -48,11 +56,27 @@ type ReferencedVideoRequest = VideoRequest & {
   referenceOrder?: ({ type: "image" | "video" | "audio"; index: number } | { type: "firstFrame" | "lastFrame" | "text" })[];
 };
 
-function seedancePrompt(request: ReferencedVideoRequest, mode: VideoMode) {
+type SubjectReferencedVideoRequest = VideoRequest & {
+  referenceOrder?: ({ type: "image" | "video" | "audio"; index: number; subjectId?: string } | { type: "firstFrame" | "lastFrame" | "text" })[];
+};
+
+/** 还需要在最终正文补身份映射的角色图片槽位：正文已有同一行「图片N + subjectId」映射时不再重复。 */
+function missingSubjectMappings(request: SubjectReferencedVideoRequest, label: "图片" | "图") {
+  const lines = request.prompt.split(/\r?\n/);
+  return (request.referenceOrder ?? []).flatMap(reference => {
+    if (reference.type !== "image" || !reference.subjectId) return [];
+    const slot = reference.index + 1;
+    const labels = label === "图" ? [`图${slot}`, `图片${slot}`] : [`图片${slot}`];
+    const mapped = lines.some(line => line.includes(reference.subjectId!) && labels.some(item => line.includes(item)));
+    return mapped ? [] : [{ subjectId: reference.subjectId, slot }];
+  });
+}
+
+export function seedancePrompt(request: ReferencedVideoRequest, mode: VideoMode) {
   // ACT: singleImage 现在按首帧提交（节点与直连工具都会补 firstFrame），标记校验与比例收敛都要按首帧任务处理，
-// 否则含 {{ref N}} 的提示词会被判成「首尾帧未提交」。
+  // 否则含 {{ref N}} 的提示词会被判成「首尾帧未提交」。
   const isFrames = mode === "singleImage" || mode === "startEndRequired" || mode === "endFrameOptional" || mode === "startFrameOptional";
-  return request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, number: string) => {
+  const prompt = request.prompt.replace(/\{\{ref (\d+)\}\}/g, (marker, number: string) => {
     const reference = request.referenceOrder?.[Number(number) - 1];
     if (!reference) throw new Error(`引用标记 ${marker} 缺少素材映射，请更新视频节点或提供 referenceOrder`);
     if (reference.type === "text") return `参考 ${Number(number)}`;
@@ -70,6 +94,10 @@ function seedancePrompt(request: ReferencedVideoRequest, mode: VideoMode) {
     }
     return `${labels[reference.type]}${reference.index + 1}`;
   });
+  // ACT: Seedance 正文用「图片N」指代参考图；显式 subjectId 必须映射进最终供应商正文，不能只留泛化的图片编号。
+  const missing = missingSubjectMappings(request, "图片");
+  if (!missing.length) return prompt;
+  return `${prompt}\n\n角色身份映射：${missing.map(item => `${item.subjectId} 使用图片${item.slot}`).join("；")}。`;
 }
 
 export default {
@@ -86,6 +114,7 @@ export default {
       adapter: { protocol: "ark.contentGeneration.v3", prompt: "seedance25", revision: 1 },
       mode: ["text", "singleImage", "startEndRequired", ["imageReference:30", "videoReference:10", "audioReference:10"]],
       audio: "optional",
+      disabledParams: ["negativePrompt"],
       ratios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
       durationResolutionMap: [
         { duration: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], resolution: ["480p", "720p", "1080p"] },
@@ -101,6 +130,7 @@ export default {
       adapter: { protocol: "ark.contentGeneration.v3", prompt: "seedance20", revision: 1 },
       mode: ["text", "singleImage", "startEndRequired", ["imageReference:9", "videoReference:3", "audioReference:3"]],
       audio: "optional",
+      disabledParams: ["negativePrompt"],
       ratios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
       durationResolutionMap: [
         { duration: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], resolution: ["480p", "720p", "1080p", "4k"] },
@@ -115,6 +145,7 @@ export default {
     const apiKey = this.config.apiKey?.trim();
     if (!apiKey) throw new Error("请填写火山引擎 Ark API Key（可与文本「火山引擎」使用同一把 Key，但需在此单独填写）");
     if (!request.prompt?.trim()) throw new Error("提示词不能为空");
+    if (request.negativePrompt?.trim()) throw new Error("当前 Seedance 适配器不支持独立负向提示词；请改为正向描述或切换支持负向提示词的模型");
 
     const adapter = adapterOf(request);
     if (!adapter) throw new Error(`Seedance 模型 ${request.model} 未登记版本化 adapter，已拒绝提交`);
@@ -152,8 +183,13 @@ export default {
     }
 
     const body: Record<string, unknown> = { model: request.model, content, duration, resolution, watermark: request.watermark ?? false };
-    // ACT: Seedance 2.5 的首帧/首尾帧任务只接受 adaptive，避免用户比例被平台拒绝。
-    if (hasFrame && request.model === "doubao-seedance-2-5-260628") body.ratio = "adaptive";
+    // ACT: Seedance 2.5 的首帧/首尾帧任务只接受 adaptive；能力层已在确认前归一，这里不能再覆盖显式锁定值。
+    if (hasFrame && adapter.prompt === "seedance25") {
+      if (request.ratio && request.ratio.trim().toLowerCase() !== "adaptive") {
+        throw new Error(`Seedance 2.5 首帧/首尾帧只支持 adaptive，不能按 ${request.ratio} 提交`);
+      }
+      body.ratio = "adaptive";
+    }
     else if (request.ratio) body.ratio = request.ratio;
     if (typeof request.generateAudio === "boolean") body.generate_audio = request.generateAudio;
 
@@ -167,7 +203,8 @@ export default {
     });
     if (!response.ok) {
       const detail = this.tool.errorMessage(await response.text());
-      throw new Error(`提交 Seedance 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}。火山引擎视频生成要求账户可用余额大于 200 元，并已开通所选模型`);
+      const retryAfterMs = retryAfterMsOf(response);
+      throw Object.assign(new Error(`提交 Seedance 视频任务失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}。火山引擎视频生成要求账户可用余额大于 200 元，并已开通所选模型`), retryAfterMs !== undefined ? { retryAfterMs } : {});
     }
 
     const created = (await response.json()) as { id?: string; task_id?: string };
@@ -186,8 +223,9 @@ export default {
     if (!query.ok) {
       const detail = this.tool.errorMessage(await query.text());
       const message = `查询 Seedance 任务失败（HTTP ${query.status}）${detail ? `：${detail}` : ""}`;
-      // ACT: 限流与服务端错误可重试；其余 4xx 多为任务不存在或鉴权失败，直接失败避免无效轮询。
-      return query.status === 429 || query.status >= 500 ? { status: "attempt_failed", error: message } : { status: "failed", error: message };
+      const retryAfterMs = retryAfterMsOf(query);
+      // 查询失败不证明订单失败；保留原句柄继续退避查询，绝不重新提交。
+      return { status: "attempt_failed", error: message, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     }
 
     const payload = (await query.json()) as Record<string, unknown>;

@@ -1,5 +1,5 @@
 import { $ } from "bun";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from "@easyvideogen/file";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from "@easyvideogen/file";
 import { file, write } from "@easyvideogen/file/bun";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +11,14 @@ if (process.platform !== "win32" || process.arch !== "x64") {
 
 const projectDir = realpathSync(resolve(import.meta.dirname, "../../.."));
 process.chdir(projectDir);
+// ACT: 发布端没有可靠的更新签名 .sig/公钥时，客户端会把应用内更新显式标为不可用；
+// 这里在打包日志中明确说明，避免把“没有签名渠道”的安装包误当成可自动更新。
+const updateSigningPublicKey = /const updateSigningPublicKey = "([^"]*)";/.exec(
+  readFileSync(resolve("apps/desktop/src/update/windowsUpdater.ts"), "utf8"),
+)?.[1] ?? "";
+if (!updateSigningPublicKey) {
+  console.warn("[Windows] 未配置更新签名公钥（apps/desktop/src/update/windowsUpdater.ts），安装包的应用内自动更新将显式显示为不可用，只能下载完整安装包升级。");
+}
 const nsisDir = resolve("build/desktop/nsis");
 const artifactDir = resolve(desktopConfig.build.artifactFolder);
 const outputFile = join(artifactDir, `${desktopConfig.app.name}-${desktopConfig.app.version}-Setup.exe`);

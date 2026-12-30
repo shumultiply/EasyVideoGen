@@ -6,7 +6,8 @@
     "dev": "vite --host",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "vue-tsc"
+    "prepareTypes": "bun scripts/prepareTypes.ts",
+    "typecheck": "bun run prepareTypes && vue-tsc"
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.1",
@@ -64,6 +65,7 @@
     "x-sender": "^1.4.6"
   },
   "devDependencies": {
+    "@easyvideogen/file": "workspace:*",
     "@types/lodash-es": "^4.17.12",
     "@types/three": "0.184.0",
     "@vitejs/plugin-vue": "^6.0.8",

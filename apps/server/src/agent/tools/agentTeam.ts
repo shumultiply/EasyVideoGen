@@ -43,7 +43,7 @@ export function createAgentTeamTools(cwd: string, file: string, resume: (
       signal?.throwIfAborted();
       const { target, content } = parameters.parse(params);
       if (target === file) throw new Error("不能向自己发送消息");
-      const { members } = await getAgentTeam(cwd, file);
+      const { members, rootFile } = await getAgentTeam(cwd, file);
       const sender = members.find(member => member.file === file);
       const recipient = members.find(member => member.file === target);
       if (!sender || !recipient) throw new Error("目标 Agent 不属于当前主会话");
@@ -71,6 +71,8 @@ export function createAgentTeamTools(cwd: string, file: string, resume: (
         active.send({ type: "agentMessage", ...message });
         return { content: [{ type: "text", text: JSON.stringify({ id: message.id, target, delivery: "queued" }) }], details: {} };
       }
+      // ACT: 本地子 Agent 只能给运行中的成员发消息；唤醒已结束成员由主 Agent 负责调度，子 Agent 走 report 上报。
+      if (file !== rootFile) throw new Error("只有主 Agent 可以唤醒已结束的成员；请通过 report 上报主 Agent 调度");
       // ACT: 空闲队友复用委派生命周期并等待本轮结束；互发给运行中的调用方只入队，不相互等待。
       const ready = Promise.withResolvers<void>();
       startingAgents.set(key, ready.promise);

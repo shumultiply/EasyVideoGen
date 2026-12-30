@@ -14,6 +14,20 @@ const isMac = process.platform === "darwin";
 const isIntelMac = isMac && process.arch === "x64";
 // ACT: typecheck 只读取当前源码和已有 SDK 文件，不安装依赖或生成文件。
 if (mode === "typecheck") {
+  const required = isIntelMac
+    ? [
+      resolve(projectDir, "compat/macIntel/node_modules/electrobun"),
+      resolve(projectDir, "compat/macIntel/generated/config.json"),
+      resolve(projectDir, "compat/macIntel/generated/electrobun.ts"),
+    ]
+    : [resolve(projectDir, ".hutch/devkit/api/sdks/main/index.ts")];
+  const missing = required.filter(path => !existsSync(path));
+  if (missing.length > 0) {
+    const prepareHint = isIntelMac
+      ? "请先执行：bun install --cwd compat/macIntel --frozen-lockfile && bun compat/macIntel/prepareTypes.ts"
+      : "请先准备与依赖锁匹配的 .hutch SDK。";
+    throw new Error(`桌面类型检查缺少以下路径：\n${missing.join("\n")}\n${prepareHint}`);
+  }
   await $`${process.execPath} run tsc --project ${isIntelMac ? "compat/macIntel/tsconfig.json" : "apps/desktop/tsconfig.json"}`.cwd(projectDir);
   process.exit(0);
 }

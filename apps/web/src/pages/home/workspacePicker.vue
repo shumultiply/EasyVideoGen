@@ -10,7 +10,7 @@
         <el-text class="directoryPath" truncated :title="listing?.absolutePath">服务器工作区{{ listing?.path ? ` / ${listing.path}` : '' }}</el-text>
         <el-button :icon="IconFolderPlus" :disabled="loading || editing || !listing || !!browseError" @click="manageEntry('mkdir')">新建文件夹</el-button>
       </div>
-      <el-alert v-if="browseError" :title="browseError" type="error" :closable="false" />
+      <el-alert v-if="browseError" :title="browseError" type="warning" :closable="false" />
       <el-table v-loading="loading" :data="listing?.entries ?? []" height="300" emptyText="当前目录为空">
         <el-table-column label="名称" minWidth="160">
           <template #default="{ row }">
@@ -21,7 +21,7 @@
         <el-table-column label="操作" width="130" align="right">
           <template #default="{ row }">
             <el-button link :disabled="loading || editing" :aria-label="`重命名 ${row.name}`" @click="manageEntry('rename', row as WorkspaceEntry)">重命名</el-button>
-            <el-button link type="danger" :disabled="loading || editing" :aria-label="`删除 ${row.name}`" @click="manageEntry('remove', row as WorkspaceEntry)">删除</el-button>
+            <el-button link type="warning" :disabled="loading || editing" :aria-label="`删除 ${row.name}`" @click="manageEntry('remove', row as WorkspaceEntry)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -83,7 +83,7 @@ async function chooseDirectory(): Promise<string | null> {
       return await new Promise<string | null>(resolve => { finishSelection = resolve; });
     }
   } catch (error) {
-    ElMessage.error(axios.isAxiosError<{ message?: string }>(error) ? error.response?.data?.message || "无法打开文件夹选择器，请重试" : "无法打开文件夹选择器，请重试");
+    ElMessage.warning(axios.isAxiosError<{ message?: string }>(error) ? error.response?.data?.message || "无法打开文件夹选择器，请重试" : "无法打开文件夹选择器，请重试");
     return null;
   }
   finally { selecting.value = false; finishSelection = undefined; }
@@ -138,7 +138,7 @@ async function manageEntry(action: "mkdir" | "rename" | "remove", entry?: Worksp
     }
     await loadDirectory(directory.path);
   } catch (error) {
-    if (error !== "cancel" && error !== "close") ElMessage.error(axios.isAxiosError<{ message?: string }>(error)
+    if (error !== "cancel" && error !== "close") ElMessage.warning(axios.isAxiosError<{ message?: string }>(error)
       ? error.response?.data?.message || "操作失败，请重试" : error instanceof Error ? error.message : "操作失败，请重试");
   } finally { editing.value = false; }
 }

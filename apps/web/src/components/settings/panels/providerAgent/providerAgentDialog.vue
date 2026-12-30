@@ -9,14 +9,14 @@
     :placeholder="dialogPlaceholder">
     <template #tool="{ tool, sessionId }">
       <div v-if="tool.name === 'submitProvider'" class="submissionStatus" role="status">
-        <el-text :type="tool.status === 'error' ? 'danger' : 'info'">{{ submissionStatus(tool) }}</el-text>
+        <el-text :type="tool.status === 'error' ? 'warning' : 'info'">{{ submissionStatus(tool) }}</el-text>
       </div>
       <div v-else-if="isBrowserTool(tool)" class="browserActivity" :class="{ failedActivity: tool.status === 'error' }" role="status">
         <icon-browser :size="15" aria-hidden="true" />
         <span>浏览器</span>
         <span class="activityState">{{ tool.status === "running" ? "正在浏览…" : tool.status === "success" ? "操作完成" : tool.status === "error" ? "操作失败" : "已中断" }}</span>
       </div>
-      <toolMessage v-else :tool="tool" :toolSessionId="sessionId || undefined" @copy="copyText" />
+      <toolMessage v-else :tool="tool" :toolSessionId="sessionId || undefined" />
     </template>
     <template #aside="{ sessionId, tools: toolCalls, status, busy }">
       <el-tabs v-model="activePane" class="generationPreview">
@@ -113,7 +113,6 @@ import type { AgentMessage } from "@/components/agent/types";
 import toolMessage from "@/components/agent/toolMessage.vue";
 import type { CustomProvider } from "@/stores/settings";
 import saveFile from "@/lib/saveFile";
-import { writeClipboardText } from "@/lib/clipboard";
 import { textProviderPrompt } from "../mediaModel/textProviderPrompt";
 import { providerPrompt } from "../mediaModel/providerPrompt";
 import type { MediaProvider } from "../mediaModel/types";
@@ -357,14 +356,10 @@ async function downloadSource() {
   if (!generatedMediaProvider.value || downloading.value) return;
   downloading.value = true;
   try { await saveFile(new Blob([generatedSource.value], { type: "text/plain;charset=utf-8" }), generatedMediaProvider.value.fileName); }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : "下载文件失败"); }
+  catch (error) { ElMessage.warning(error instanceof Error ? error.message : "下载文件失败"); }
   finally { downloading.value = false; }
 }
 
-async function copyText(value: string) {
-  try { await writeClipboardText(value); }
-  catch { ElMessage.error("复制失败"); }
-}
 </script>
 
 <style lang="scss" scoped>
@@ -382,7 +377,7 @@ async function copyText(value: string) {
   font-size: 12px;
 
   &.failedActivity {
-    color: var(--el-color-danger);
+    color: var(--el-color-warning);
   }
 }
 

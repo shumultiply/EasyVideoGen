@@ -1,6 +1,6 @@
 ## A10. Full-Film Output Structure
 
-Long narratives must distinguish between “full-film planning” and “current batch delivery.” The full-film overview remains in Chinese. The body of each generation segment must use the uniquely matching template from A9.1–A9.5, based on the model routing parsed in A0.2.
+Long narratives must distinguish between “full-film planning” and “current batch delivery.” The full-film overview remains in Chinese. The body of each generation segment must use the uniquely matching template from A9.1–A9.5, based on the model routing resolved in step 4 “Resolve the real model” of the workflow skill's main flow.
 
 ```text
 ═══════════════════════════════════════════
@@ -27,7 +27,7 @@ Full-Film Overview
 · Source story fidelity status: must be “passed”; if the source text itself has gaps/conflicts, only note the issues and do not invent story content
 
 ─────────────────────────────────────────
-Select the unique template based on the A0.2 parsing result:
+Select the unique template based on the result of step 4 “Resolve the real model” in the workflow skill's main flow:
 If the target model is Seedance 2.0:
 [G01] Use A9.1 “Asset Identifiers + Formal Prompt”
 [G02] Use A9.1
@@ -63,7 +63,7 @@ Other models:
 Segment table: G01 | 5s | 2 beats | hands: A left free / right holding glass, B left free / right free | crowd: as required by the script
 ```
 
-When the beat count exceeds `duration / 1.5`, split the segment first and then write the prompt; this budget validates beat count only, not action-chain density inside one beat. Hand occupancy must match the `shotPlanCheck` result.
+When the beat count exceeds `duration / 1.5`, consider splitting the segment first and then writing the prompt; this is an experience hint, not a gate on action-chain density inside one beat. Call `shotPlanCheck` explicitly only when you want to view those hints. Hand occupancy should match the actual submitted ShotIR; a `shotPlanCheck` result does not validate the rendered image.
 
 **A9.2 conciseness rule, Seedance 2.5 only:** The full-film overview explains “why it is divided this way.” The per-segment prompt explains “how this segment is generated specifically.” Do not repeat overview content in every 2.5 `Objective` or `Timeline`.
 

@@ -157,9 +157,23 @@ export function getModelReasoning(providerId: string, model: z.infer<typeof prov
   return { reasoning, thinkingLevelMap, reasoningLevels, reasoningGuessed, compat };
 }
 
-export function getModelLimits(providerId: string, model: z.infer<typeof providerSchema>["models"][number]) {
-  // ACT: 优先级 = 用户显式配置 > 硬编码表 > 内置目录 > 保守默认（窗口 262144 / 输出 32768），逐字段生效。
-  // 目录层先找 provider 精确命中（不区分大小写）；中转站的 providerId 基本不会等于内置厂商名，
+// ACT: 中转站平台级 max_tokens 硬上限。部分中转平台对 max_tokens 有独立于模型的平台级上限，
+// 超过即返回 max_tokens_exceeded 400（如 AIOS Cloud 对所有模型限 32768）。硬编码表/目录返回的是
+// 厂商官方上限（如 gpt-5.6-sol 的 128000），对中转站偏大，必须按平台实际能力收敛，否则请求直接被
+// 平台拒绝。该上限低于硬编码表/目录，但高于用户在供应商配置里显式填写的值（见 getModelLimits）。
+const platformMaxTokensCaps: { host: RegExp; maxTokens: number }[] = [
+  { host: /(?:^|\.)aios\.cloud$/i, maxTokens: 32768 },
+];
+
+function platformMaxTokensCap(apiUrl: string | undefined) {
+  if (!apiUrl) return undefined;
+  try { return platformMaxTokensCaps.find(cap => cap.host.test(new URL(apiUrl).hostname))?.maxTokens; }
+  catch { return undefined; }
+}
+
+export function getModelLimits(providerId: string, model: z.infer<typeof providerSchema>["models"][number], apiUrl?: string) {
+  // ACT: 优先级 = 用户显式配置 > 平台级上限 > 硬编码表 > 内置目录 > 保守默认（窗口 262144 / 输出 32768），
+  // 逐字段生效。目录层先找 provider 精确命中（不区分大小写）；中转站的 providerId 基本不会等于内置厂商名，
   // 未命中时回退"同 ID 全部候选条目数值逐项一致才采用"，不一致就不猜。只认精确命中会让目录层
   // 对中转站整体失效，把 gpt-4-turbo（128000/4096）这类模型的窗口和输出上限放大到默认值，
   // max_tokens 超过模型真实上限时上游直接 400。
@@ -175,7 +189,7 @@ export function getModelLimits(providerId: string, model: z.infer<typeof provide
   };
   const contextWindow = model.contextWindow ?? limits?.contextWindow ?? catalog?.contextWindow ?? consistent(item => item.contextWindow) ?? 262144;
   // ACT: 输出上限不得超过窗口：用户只填其中一项时，另一项来自表或目录，可能组合出超限值。
-  const maxTokens = Math.min(model.maxOutputTokens ?? limits?.maxTokens ?? catalog?.maxTokens ?? consistent(item => item.maxTokens) ?? 32768, contextWindow);
+  const maxTokens = Math.min(model.maxOutputTokens ?? limits?.maxTokens ?? catalog?.maxTokens ?? consistent(item => item.maxTokens) ?? 32768, contextWindow, platformMaxTokensCap(apiUrl) ?? Number.MAX_SAFE_INTEGER);
   return { contextWindow, maxTokens };
 }
 
@@ -208,7 +222,7 @@ export function getConfiguredModel(providerId: string, modelId: string) {
   if (!model) throw Object.assign(new Error("所选模型不存在，请重新选择"), { status: 400 });
   const baseUrl = new URL(provider.apiUrl);
   if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
-  const limits = getModelLimits(providerId, model);
+  const limits = getModelLimits(providerId, model, provider.apiUrl);
   return { provider, model: { ...model, ...getModelReasoning(providerId, model, provider.protocol, provider.apiUrl), contextWindow: limits.contextWindow, maxOutputTokens: limits.maxTokens }, baseUrl: baseUrl.href.replace(/\/+$/, "") };
 }
 
@@ -254,7 +268,7 @@ export function listAiModels() {
     // ACT: 与 DeepSeek 模式一致，无密钥时不暴露模型，避免选中后才在生成时报错。
     if (providerRequiresApiKey(provider.id) && !provider.apiKey.trim()) return [];
     return provider.models.filter(model => model.id.trim()).map(model => {
-      const limits = getModelLimits(provider.id, model);
+      const limits = getModelLimits(provider.id, model, provider.apiUrl);
       return {
         providerId: provider.id, providerLabel: provider.label, protocol: provider.protocol, modelId: model.id, label: model.label,
         contextWindow: limits.contextWindow, maxOutputTokens: limits.maxTokens,

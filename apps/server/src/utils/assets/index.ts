@@ -20,9 +20,9 @@ export async function getAssetsDirectory() {
   }
 }
 
-async function resolveAssetPath(path: string) {
+async function resolveAssetPath(path: string, allowMissing = false) {
   const root = await getAssetsDirectory();
-  const resolved = await resolveWorkspacePath(root, path);
+  const resolved = await resolveWorkspacePath(root, path, allowMissing);
   protectWorkspaceRoot(resolved.directory, resolved.path);
   return resolved;
 }
@@ -49,7 +49,7 @@ export async function readAssetFile(path: string, signal?: AbortSignal) {
 
 export async function writeAssetFile(path: string, content: string | Uint8Array, revision?: string) {
   if (Buffer.byteLength(content) > maxAssetBytes) throw new Error("素材文件不能超过 100 MB");
-  const target = await resolveAssetPath(path);
+  const target = await resolveAssetPath(path, revision === undefined);
   const release = lockWorkspaceFiles([target.path]);
   try {
     if (revision !== undefined) {
@@ -62,7 +62,7 @@ export async function writeAssetFile(path: string, content: string | Uint8Array,
 }
 
 export async function createAssetDirectory(path: string) {
-  const target = await resolveAssetPath(path);
+  const target = await resolveAssetPath(path, true);
   const release = lockWorkspaceFiles([target.path]);
   try { await mkdir(target.path); }
   finally { release(); }
@@ -70,7 +70,7 @@ export async function createAssetDirectory(path: string) {
 
 export async function moveAsset(path: string, target: string) {
   const source = await resolveAssetPath(path);
-  const destination = await resolveAssetPath(target);
+  const destination = await resolveAssetPath(target, true);
   destination.path = resolve(dirname(destination.path), basename(resolve(destination.directory, target)));
   const release = lockWorkspaceFiles([source.path, destination.path]);
   try {
@@ -103,13 +103,13 @@ export async function importAssetFile(cwd: string, path: string, target?: string
   const source = await readAssetFile(path, signal);
   const directory = await realpath(cwd);
   const workspacePath = target ?? `assets/imported/${randomUUID()}${extname(source.path)}`;
-  const destination = await resolveWorkspacePath(directory, workspacePath, target === undefined);
+  const destination = await resolveWorkspacePath(directory, workspacePath, true);
   protectWorkspaceRoot(directory, destination.path);
   const release = lockWorkspaceFiles([destination.path]);
   try {
     signal?.throwIfAborted();
     if (target === undefined) await mkdir(dirname(destination.path), { recursive: true });
-    const checked = await resolveWorkspacePath(directory, workspacePath);
+    const checked = await resolveWorkspacePath(directory, workspacePath, true);
     signal?.throwIfAborted();
     await writeWorkspaceFile(checked.path, source.content, true);
     return { path: source.path, workspacePath: relative(directory, checked.path).split(sep).join("/"), revision: source.revision };

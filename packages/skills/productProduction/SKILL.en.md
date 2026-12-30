@@ -11,6 +11,10 @@ metadata:
 
 This skill owns product content: selling points, references, authorization, advertising expression, appearance fidelity, and product shot organization. The generic process follows workflow; character, scene, prop, and style assets follow production; story conflict and character performance follow dramaProduction. Model capabilities, interface protocols, reference slots, duration, and audio support come from the real tools and vendor adapters.
 
+> Mode rule: in unattended mode, the main Agent completes the same quality gates itself and adopts the recommended option to continue, without waiting for human confirmation; real payment, permission, and irreversible-operation authorization are still enforced by the server. A `delegatedToAgent` answer means the decision was handed back to the main Agent, not that the step was skipped or failed.
+>
+> Review rule: when the user explicitly asks for review first, ordinary mode shows the real version and waits for the user's reply before continuing. When the user has not asked to review first, proceed directly within the confirmed scope and authorization; do not impose fixed stage approvals. Real choices, actions beyond existing authorization, irreversible operations, and paid generation still need actual authorization; an ordinary "continue" does not grant new payment authorization.
+
 ## When to use
 
 - The user asks for a product ad, brand film, product showcase image, selling-point video, or a shot using a real product reference.
@@ -26,14 +30,14 @@ Do not load this skill for ordinary Q&A, pure canvas work, or a drama without a 
 4. **Selling points**: every selling point must become a visible action, usage scene, material response, or comparison result; do not stack adjectives. Do not expand unconfirmed selling points as "industry standard".
 5. **Advertising expression**: a product ad may have no dialogue; do not force a quarrel into it. People, scenes, and shots serve the product and its selling points. Add dramaProduction only when story conflict is genuinely required; this skill does not replace it.
 6. **Product shot organization**: decide the generation unit before ordering shots. Product appearance, hand operation, usage result, and brand visibility must stay continuous; the same product keeps the same reference, color scheme, and structure across shots. Product images use a real reference and the ImagePlan product contract; product videos use the ShotIR product contract, do not read narrative A9, and do not require dialogue.
-7. **Acceptance**: product form that differs from the confirmed reference, invented specs/certification text, or a changed product shape are objective failures; color and composition preferences are subjective and go to the user. Visual quality and product likeness require real inspection; code validation is not visual acceptance.
+7. **Acceptance**: product form that differs from the confirmed reference, invented specs/certification text, or a changed product shape are objective failures; color and composition preferences are subjective: ordinary mode lets the user decide, and unattended mode lets the main Agent choose the recommended option under the current valid requirement. Visual quality and product likeness require real inspection; code validation is not visual acceptance.
 
 ## Order of use
 
 1. Confirm product facts, references, authorization, and the advertising goal.
 2. Read the production skill's character/scene/prop/style rules when assets are needed, then write product shots.
 3. Add dramaProduction when character relationships and performance are needed; do not load narrative rules for a pure product showcase.
-4. Before generation, present the real model, specs, references, full prompt, and quantity and obtain compute authorization; after generation, inspect real outputs and let the user adopt.
+4. Before generation, present the real model, specs, references, full prompt, and quantity: ordinary mode obtains compute authorization, and unattended mode proceeds under current valid authorization and the server's budget gate. After generation, inspect real outputs; wait for confirmation before adoption only when the user explicitly asked to review first, otherwise adopt within the authorized scope after self-check; in unattended mode the main Agent self-checks and adopts the recommended option to continue.
 5. Export follows the workflow delivery contract; frame checks are still required.
 
 ## Boundaries

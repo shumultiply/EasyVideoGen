@@ -16,23 +16,44 @@
               <el-input v-model="searchQuery" :prefixIcon="IconSearch" placeholder="搜索画布" aria-label="搜索画布" clearable @keydown.esc.stop="searchQuery = ''" />
               <el-button class="iconButton" text :icon="IconFolderPlus" :disabled="pickerBusy || editingId !== null || folderDraft !== null" title="新建文件夹" aria-label="新建画布文件夹" @click="startFolder" />
               <el-button class="iconButton" text :icon="IconPlus" :disabled="pickerBusy || editingId !== null || folderDraft !== null" title="新增画布" aria-label="新增画布" @click="handleAddCanvas" />
+              <el-button v-if="hasActiveAlternativeContext" class="iconButton" text :icon="IconListDetails" title="查看备选方案" aria-label="查看备选方案" @click="alternativesDialogVisible = true" />
             </div>
             <el-scrollbar v-loading="loadingTree" maxHeight="min(440px, calc(100dvh - 198px))">
+              <!-- ACT: 当前会话清单里的分支画布在 .agent 内部，单独列出打开入口，不把整个 .agent 当普通目录暴露。 -->
+              <div v-if="branchCanvases.length" class="branchCanvasSection" aria-label="当前会话的分支画布">
+                <div class="branchCanvasTitle">{{ translate("当前会话的分支画布") }}</div>
+                <el-button
+                  v-for="branch in branchCanvases"
+                  :key="branch.branchId"
+                  text
+                  class="branchCanvasEntry"
+                  :class="{ branchCanvasActive: activeCanvasId === branch.canvasPath }"
+                  :title="branch.canvasPath"
+                  :disabled="pickerBusy"
+                  @click="openBranchCanvas(branch)">
+                  <icon-vector :size="16" aria-hidden="true" />
+                  <span class="entryName">{{ branch.title }}</span>
+                  <icon-check v-if="activeCanvasId === branch.canvasPath" class="selectedIcon" :size="16" aria-hidden="true" />
+                </el-button>
+                <el-button text class="branchCanvasDetails" @click="alternativesDialogVisible = true">{{ translate("方案详情、预览与改选") }}</el-button>
+              </div>
               <el-tree v-if="canvasListVisible" ref="canvasTree" class="canvasTree" :data="treeEntries" nodeKey="path" :props="{ label: 'name', isLeaf: entry => entry.type === 'file' || entry.draft || entry.empty === true }" lazy :load="loadTreeNode" :defaultExpandedKeys="expandedFolders" :autoExpandParent="false" :icon="IconChevronRight" :currentNodeKey="activeCanvasId" :filterNodeMethod="filterEntry" highlightCurrent emptyText="" @nodeClick="selectEntry" @nodeExpand="expandFolder" @nodeCollapse="collapseFolder">
                 <template #default="{ data, node }">
-                  <div class="canvasEntry" :title="data.path" @contextmenu="openItemMenu($event, data)">
+                  <div class="canvasEntry" :title="entryTitle(data)" @contextmenu="openItemMenu($event, data)">
                     <component v-if="data.type === 'directory'" :is="node.expanded && !node.isLeaf ? IconFolderOpen : IconFolder" class="folderIcon" :size="18" aria-hidden="true" />
+                    <icon-alert-triangle v-else-if="damagedCanvas(data.path)" class="damagedIcon" :size="18" aria-hidden="true" />
                     <icon-vector v-else class="canvasIcon" :size="18" />
                     <el-input v-if="data.draft" ref="folderInput" v-model="folderDraft" class="nameEditor" size="small" aria-label="文件夹名称" :disabled="busy" :maxlength="120" @click.stop @keydown.stop @keydown.enter.prevent="saveFolder" @keydown.esc.prevent="cancelFolder" @blur="saveFolder" />
                     <el-input v-else-if="editingId === data.path" ref="nameInput" v-model="canvasName" class="nameEditor" size="small" :disabled="busy" :maxlength="120" :aria-label="newCanvasId === data.path ? '新画布名称' : '画布名称'" @click.stop @keydown.stop @keydown.enter="saveCanvas" @keydown.esc.prevent="finishEdit" @blur="saveCanvas" />
                     <span v-else class="entryName">{{ data.name }}</span>
+                    <span v-if="damagedCanvas(data.path)" class="damagedTag">{{ translate("无法解析") }}</span>
                     <icon-check v-if="activeCanvasId === data.path" class="selectedIcon" :size="16" aria-hidden="true" />
-                    <el-button v-if="!data.draft && editingId !== data.path" class="moreButton" text :icon="IconDots" :disabled="pickerBusy || editingId !== null || folderDraft !== null || isReadOnlyCanvas(data.path)" :aria-label="'更多 ' + data.name" title="更多" @click.stop="openItemMenu($event, data)" />
+                    <el-button v-if="!data.draft && editingId !== data.path && !damagedCanvas(data.path)" class="moreButton" text :icon="IconDots" :disabled="pickerBusy || editingId !== null || folderDraft !== null || isReadOnlyCanvas(data.path)" :aria-label="'更多 ' + data.name" title="更多" @click.stop="openItemMenu($event, data)" />
                   </div>
                 </template>
               </el-tree>
             </el-scrollbar>
-            <el-text v-if="renameError" type="danger" role="alert">{{ renameError }}</el-text>
+            <el-text v-if="renameError" type="warning" role="alert">{{ renameError }}</el-text>
           </div>
         </el-popover>
       </div>
@@ -58,6 +79,7 @@
       </el-dropdown-menu>
     </template>
   </el-dropdown>
+  <alternativesDialog v-model="alternativesDialogVisible" :directory="directory" />
 </template>
 
 <script setup lang="ts">
@@ -66,12 +88,14 @@ import { translate } from "@easyvideogen/i18n/vue";
 import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch, type ShallowRef } from "vue";
 import { Panel, useVueFlow, type FlowExportObject } from "@vue-flow/core";
 import { ElMessage, ElMessageBox, type DropdownInstance, type FilterNodeMethodFunction, type InputInstance, type LoadFunction, type TreeInstance } from "element-plus";
-import { IconVector, IconCheck, IconChevronDown, IconChevronUp, IconChevronRight, IconDots, IconFolder, IconFolderOpen, IconFolderPlus, IconPlus, IconSearch } from "@tabler/icons-vue";
-import { useWorkspaceStore } from "@/stores/workspace";
-import useWorkspaceFiles from "@/lib/workspaceFiles";
-import { getCanvasAssetDirectories, isCanvasFile } from "@/pages/workspace/canvasFile";
+import { IconVector, IconAlertTriangle, IconCheck, IconChevronDown, IconChevronUp, IconChevronRight, IconDots, IconFolder, IconFolderOpen, IconFolderPlus, IconListDetails, IconPlus, IconSearch } from "@tabler/icons-vue";
+import { planPendingCanvas, useWorkspaceStore } from "@/stores/workspace";
+import useWorkspaceFiles, { beginAlternativeCanvasOpen, endAlternativeCanvasOpen, getActiveAlternativeContext, isAlternativeCanvasDocument, isAlternativeCanvasOpening, refreshActiveAlternativeBranchCanvases, rememberAlternativeCanvasContext, useActiveAlternativeContext, useAlternativeBranchCanvases, type AlternativeBranchCanvasEntry, type WorkspaceWriteAuthority } from "@/lib/workspaceFiles";
+import alternativesDialog from "@/components/agent/alternativesDialog.vue";
+import { canvasCorruptReason, classifyCanvasFile, getCanvasAssetDirectories } from "@/pages/workspace/canvasFile";
 import { dropLegacyVideoInputEdges, findRemainingCanvas } from "../canvasFiles";
 import { canvasSchemaVersion, readCanvas } from "../canvasMigration";
+import { knownCanvasRevision, migrateCanvasReadRevisions, noteCanvasDocumentRevision, noteCanvasReadRevision, rememberCanvasWriteRevision } from "../useCanvasTools";
 
 const props = defineProps<{
   directory?: string;
@@ -94,10 +118,40 @@ function saveProjectName(event: Event) {
   projectNameDraft.value = workspaceName.value;
 }
 
-type Canvas = { id: string; name: string; revision?: string; flow?: Pick<FlowExportObject, "nodes" | "edges" | "viewport">; readOnly?: boolean };
+type Canvas = {
+  id: string;
+  name: string;
+  revision?: string;
+  flow?: Pick<FlowExportObject, "nodes" | "edges" | "viewport">;
+  readOnly?: boolean;
+  /** ACT: JSON 无法解析的损坏画布；保留在列表里提示并允许另存备份，不当成“没有画布”。 */
+  corrupt?: boolean;
+  corruptReason?: string;
+};
 const canvases = inject<ShallowRef<Canvas[]>>("canvasList", shallowRef<Canvas[]>([]));
+/** ACT: 当前活动会话已加载清单里的分支画布（.agent 内部记录），只在画布菜单额外列出，不走公开文件列表。 */
+const alternativeBranchCanvases = useAlternativeBranchCanvases();
+const branchCanvases = computed(() => alternativeBranchCanvases.value.filter(entry => entry.directory === props.directory));
+const activeAlternativeContext = useActiveAlternativeContext();
+const hasActiveAlternativeContext = computed(() => activeAlternativeContext.value?.directory === props.directory);
+const alternativesDialogVisible = ref(false);
+let branchRequest: AbortController | undefined;
+/** ACT: 画布菜单/分支恢复按活跃工作区+会话+清单按需取分支成员；不自动读取清单详情或预览。 */
+function loadBranchCanvases() {
+  branchRequest?.abort();
+  const controller = new AbortController();
+  branchRequest = controller;
+  const directory = props.directory;
+  if (!directory) return Promise.resolve(undefined);
+  return refreshActiveAlternativeBranchCanvases(directory, controller.signal)
+    .catch(error => {
+      if (!controller.signal.aborted) console.warn("[Canvas] 读取当前会话的分支画布失败", error);
+      return undefined;
+    })
+    .finally(() => { if (branchRequest === controller) branchRequest = undefined; });
+}
 const getRetainedNodes = inject<(id: string) => { id: string; data?: unknown }[]>("canvasAssetNodes", () => []);
-const performFileAction = inject<(directory: string, action: "copy" | "rename" | "move" | "delete", path: string, target?: string, entryType?: "canvas" | "directory") => Promise<void>>("performWorkspaceFileAction");
+const performFileAction = inject<(directory: string, action: "copy" | "rename" | "move" | "delete", path: string, target?: string, entryType?: "canvas" | "directory", authority?: WorkspaceWriteAuthority) => Promise<void>>("performWorkspaceFileAction");
 const boundCanvas = shallowRef<Canvas>();
 const activeCanvasId = defineModel<string>("canvasId", { default: "" });
 const readOnly = defineModel<boolean>("readOnly", { default: false });
@@ -105,7 +159,17 @@ watch(canvases, () => {
   if (boundCanvas.value) activeCanvasId.value = canvases.value.includes(boundCanvas.value) ? boundCanvas.value.id : "";
 }, { flush: "sync" });
 const canvasListVisible = ref(false);
-const activeCanvasName = computed(() => canvases.value.find(canvas => canvas.id === activeCanvasId.value)?.name || translate("选择画布"));
+/** 分支画布以清单里的方案标题展示，文件 basename 都是 canvas.json，直接用文件名会误导。 */
+function branchCanvasTitle(path: string) {
+  return alternativeBranchCanvases.value.find(entry => entry.directory === props.directory && entry.canvasPath === path)?.title;
+}
+function canvasDisplayName(canvas: Canvas) {
+  return branchCanvasTitle(canvas.id) ?? canvas.name;
+}
+const activeCanvasName = computed(() => {
+  const active = canvases.value.find(canvas => canvas.id === activeCanvasId.value);
+  return active ? canvasDisplayName(active) : translate("选择画布");
+});
 const busy = ref(false);
 const initialized = ref(false);
 const loadError = ref("");
@@ -156,12 +220,88 @@ const treeEntries = computed(() => {
 const moveFolders = computed(() => [{ path: "", label: translate("画布根目录") }, ...folders.value.map(folder => ({ path: folder.path, label: folder.path }))]);
 
 function parentPath(path: string) { return path.slice(0, path.lastIndexOf("/") + 1).replace(/\/$/, ""); }
+/** ACT: 损坏画布保留在列表里；这里取它的原因做提示，绝不能静默当成“不是画布”丢掉。 */
+function damagedCanvas(path: string) {
+  const canvas = canvases.value.find(item => item.id === path);
+  return canvas?.corrupt ? canvas : undefined;
+}
+function entryTitle(entry: CanvasEntry) {
+  const damaged = damagedCanvas(entry.path);
+  return damaged ? `${entry.path}：${damaged.corruptReason ?? translate("无法解析")}` : entry.path;
+}
+function canvasBaseName(path: string) {
+  return path.split("/").pop()?.replace(/\.json$/i, "") || path;
+}
+/** ACT: 打开损坏条目的唯一反馈是说明文件、原因与修复/备份入口，不切换画布、不新建画布。 */
+async function showDamagedCanvas(path: string) {
+  const damaged = damagedCanvas(path);
+  if (!damaged) return;
+  canvasListVisible.value = false;
+  await ElMessageBox.alert(
+    `文件：${damaged.id}；原因：${damaged.corruptReason ?? translate("无法解析")}。原文件未被修改，也不会被自动覆盖。可先“另存备份”保留现场，再到“文档”面板打开该文件修复 JSON；修好后刷新画布即可重新打开。`,
+    translate("画布无法解析"),
+    { confirmButtonText: translate("知道了"), showClose: false },
+  ).catch(() => {});
+}
+/** ACT: 仅复制损坏文件做备份，绝不覆盖原文件，也不把备份写成新的画布文件。 */
+async function backupDamagedCanvas(canvasId: string) {
+  const directory = props.directory;
+  if (!directory) return;
+  const files = useWorkspaceFiles(directory);
+  try {
+    for (let index = 1; index <= 20; index++) {
+      const target = `${canvasId}.bak${index === 1 ? "" : `-${index}`}`;
+      try {
+        await files.copy(canvasId, target);
+        ElMessage.success(`已另存备份「${target}」，原损坏画布未被修改。`);
+        return;
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 409) continue;
+        throw error;
+      }
+    }
+    ElMessage.warning("同名备份文件过多，请先清理后再备份。");
+  } catch (error) {
+    ElMessage.warning(errorMessage(error, "另存备份失败"));
+  }
+}
+/** ACT: 从画布菜单打开当前会话清单里的分支画布；先登记领域读取归属，再交给画布宿主前台打开。 */
+async function openBranchCanvas(entry: AlternativeBranchCanvasEntry) {
+  const directory = getCanvasDirectory();
+  if (busy.value || !directory) return;
+  if (!isAlternativeCanvasDocument(entry.canvasPath)) {
+    ElMessage.warning("该分支画布路径不属于备选方案目录，已拒绝打开");
+    return;
+  }
+  canvasListVisible.value = false;
+  busy.value = true;
+  try {
+    rememberAlternativeCanvasContext(directory, entry.canvasPath, {
+      ...(entry.sessionFile ? { sessionFile: entry.sessionFile } : {}),
+      ...(entry.manifestPath ? { manifestPath: entry.manifestPath } : {}),
+    });
+    if (props.activateCanvas) await props.activateCanvas(entry.canvasPath);
+    else {
+      if (!canvases.value.some(canvas => canvas.id === entry.canvasPath)) mergeCanvases([{ id: entry.canvasPath, name: entry.title }]);
+      await applyCanvas(entry.canvasPath, directory);
+    }
+    checkCanvasDirectory(directory);
+    // ACT: 分支画布已经从画布菜单成功打开后，通知会话清理“无法重新打开”的旧提示。
+    window.dispatchEvent(new CustomEvent("easyvideogen:alternativeCanvasOpened", { detail: { directory, canvasPath: entry.canvasPath } }));
+  } catch (error) {
+    if (props.directory === directory) ElMessage.warning(errorMessage(error, "打开分支画布失败"));
+  } finally {
+    if (props.directory === directory) busy.value = false;
+  }
+}
 const filterEntry: FilterNodeMethodFunction = (query: string, entry) => !!entry.draft || String(entry.path).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 watch([searchQuery, treeEntries], async () => { await nextTick(); canvasTree.value?.filter(searchQuery.value); });
 watch(canvasListVisible, opened => {
-  if (!opened) { treeRequest++; loadingTree.value = false; itemMenu.value?.handleClose(); cancelFolder(); }
+  if (opened) { void loadBranchCanvases(); return; }
+  treeRequest++; loadingTree.value = false; itemMenu.value?.handleClose(); cancelFolder();
 });
-onBeforeUnmount(() => treeController.abort());
+watch(activeAlternativeContext, () => { if (canvasListVisible.value) void loadBranchCanvases(); });
+onBeforeUnmount(() => { branchRequest?.abort(); treeController.abort(); });
 
 function treeChildren(path: string): CanvasEntry[] {
   let entries = treeEntries.value;
@@ -260,7 +400,10 @@ async function refreshTree() {
 }
 
 function selectEntry(entry: CanvasEntry) {
-  if (entry.type === "file" && !pickerBusy.value && editingId.value === null && folderDraft.value === null) void handleSwitchCanvas(entry.path);
+  if (entry.type !== "file" || pickerBusy.value || editingId.value !== null || folderDraft.value !== null) return;
+  // ACT: 损坏画布不可打开，但必须给出文件名/原因/修复指引，而不是静默无反应。
+  if (damagedCanvas(entry.path)) { void showDamagedCanvas(entry.path); return; }
+  void handleSwitchCanvas(entry.path);
 }
 
 watch(() => props.directory, async (directory, _previous, onCleanup) => {
@@ -286,16 +429,17 @@ watch(() => props.directory, async (directory, _previous, onCleanup) => {
     editingId.value = null;
     renameError.value = "";
     if (!directory) return;
-    // 首页“发送”要求先新建画布：只在本次加载消费一次，避免刷新后重复新建。
-    const createNewCanvas = workspaceStore.pendingCanvasMode === "new";
-    workspaceStore.pendingCanvasMode = "";
+    // 首页“发送”只消费一次画布准备方式，避免刷新后重复建画布；defer 由首页提交事务自行创建并确认本次画布。
+    const pendingMode = workspaceStore.consumePendingCanvasMode();
     await loadDirectory("");
     // ACT: 根目录无画布时逐层查找，找到即停止；其余目录仍按需加载。
-    for (let index = 0; !canvases.value.length && index < folders.value.length; index++) {
+    // ACT: 损坏条目也算已列出，但不能因此停止找可打开的画布。
+    for (let index = 0; !canvases.value.some(canvas => !canvas.corrupt) && index < folders.value.length; index++) {
       await loadDirectory(folders.value[index]!.path);
     }
     if (cancelled) return;
-    if (!createNewCanvas && !canvases.value.length) {
+    const pendingPlan = planPendingCanvas(pendingMode, canvases.value.length > 0);
+    if (pendingPlan.createDefaultCanvas) {
       try {
         const canvas = await createCanvasFile(directory, "画布1", controller.signal);
         checkCanvasDirectory(directory, controller.signal);
@@ -315,21 +459,70 @@ watch(() => props.directory, async (directory, _previous, onCleanup) => {
     }
     if (cancelled) return;
     let initialCanvas: string | undefined;
-    if (createNewCanvas) {
+    if (pendingPlan.createNewCanvas) {
       const canvas = await createCanvasFile(directory, undefined, controller.signal);
       checkCanvasDirectory(directory, controller.signal);
       mergeCanvases([canvas]);
       initialCanvas = canvas.id;
     } else {
-      // 优先恢复上次使用的画布，其次显式指定的画布，最后回退到列表首项。
-      initialCanvas = [props.initialCanvasId, workspaceStore.lastCanvasByProject[directory]]
-        .find(id => id && canvases.value.some(canvas => canvas.id === id)) ?? canvases.value[0]?.id;
+      const openableCanvases = () => canvases.value.filter(canvas => !canvas.corrupt);
+      const preferred = [props.initialCanvasId, workspaceStore.lastCanvasByProject[directory]]
+        .filter((id): id is string => !!id);
+      // 优先恢复上次使用的画布，其次显式指定的画布，最后回退到列表首项；损坏画布不参与恢复。
+      initialCanvas = preferred.find(id => openableCanvases().some(canvas => canvas.id === id));
+      // ACT: 分支画布在 .agent 内部，不在公开画布列表里；用会话/面板已登记的归属读入后再打开。
+      if (!initialCanvas) {
+        const branchCandidate = preferred.find(id => isAlternativeCanvasDocument(id) && !canvases.value.some(canvas => canvas.id === id));
+        // ACT: 会话正在自动重开同一分支时让出本次装载，避免同一分支画布被挂出两个实例。
+        if (branchCandidate && !isAlternativeCanvasOpening(directory, branchCandidate)) {
+          beginAlternativeCanvasOpen(directory, branchCandidate);
+          try {
+            // ACT: 只按当前活跃会话的清单成员恢复分支；旧会话/同名清单的残留登记不能授权打开，也不静默回退主画布。
+            let ownsBranch = false;
+            const deadline = Date.now() + 2000;
+            while (Date.now() < deadline) {
+              const context = getActiveAlternativeContext(directory);
+              if (context) {
+                const entries = await refreshActiveAlternativeBranchCanvases(directory, controller.signal);
+                if (!entries) {
+                  // 归属在查询期间收敛（如控制视图补到 manifestPath）时重试一次。
+                  await new Promise(resolve => setTimeout(resolve, 100));
+                  checkCanvasDirectory(directory, controller.signal);
+                  continue;
+                }
+                ownsBranch = !!entries?.some(entry => entry.canvasPath === branchCandidate);
+                break;
+              }
+              await new Promise(resolve => setTimeout(resolve, 100));
+              checkCanvasDirectory(directory, controller.signal);
+            }
+            if (!ownsBranch) throw new Error("当前会话或分支清单没有该分支的归属");
+            mergeCanvases([{ id: branchCandidate, name: branchCanvasTitle(branchCandidate) ?? canvasBaseName(branchCandidate) }]);
+            await applyCanvas(branchCandidate, directory, controller.signal);
+            initialCanvas = branchCandidate;
+            window.dispatchEvent(new CustomEvent("easyvideogen:alternativeCanvasOpened", { detail: { directory, canvasPath: branchCandidate } }));
+          } catch (err) {
+            if (cancelled) return;
+            canvases.value = canvases.value.filter(canvas => canvas.id !== branchCandidate);
+            // ACT: 没有归属时明确提示可操作的入口，不静默回落主画布且不报错。
+            ElMessage.warning(`上次打开的分支画布「${branchCandidate}」无法打开：${errorMessage(err, "缺少归属上下文")}。请打开对应会话，在画布菜单的“备选方案”入口重新打开该分支画布`);
+          } finally {
+            endAlternativeCanvasOpen(directory, branchCandidate);
+          }
+        }
+      }
+      if (!initialCanvas) {
+        const damaged = preferred.find(id => damagedCanvas(id));
+        if (damaged) ElMessage.warning(`上次打开的画布「${damaged}」无法解析，原文件未被覆盖也不会被自动改写；可先另存备份，再到“文档”面板修复 JSON。`);
+        initialCanvas = openableCanvases()[0]?.id;
+      }
     }
     if (initialCanvas) await applyCanvas(initialCanvas, directory, controller.signal);
   } catch (err) {
     if (!cancelled) {
       loadError.value = errorMessage(err, "读取画布失败");
-      if (!props.initialCanvasId) ElMessage.error(loadError.value);
+      if (props.initialCanvasId) ElMessage.warning(loadError.value);
+      else console.warn("读取画布失败：", loadError.value);
     }
   } finally {
     if (!cancelled) { busy.value = false; initialized.value = true; }
@@ -372,6 +565,8 @@ async function applyCanvas(canvasId: string, directory: string, signal?: AbortSi
   const nextCanvas = canvases.value.find(canvas => canvas.id === canvasId);
   const currentCanvas = canvases.value.find(canvas => canvas.id === activeCanvasId.value);
   if (!nextCanvas) throw new Error("画布不存在，请重新获取画布列表");
+  // ACT: 损坏画布不能装载成空画布；提示文件与原因，原文件保持不动。
+  if (nextCanvas.corrupt) throw new Error(`画布「${nextCanvas.name}」无法解析：${nextCanvas.corruptReason ?? "JSON 格式错误"}。原文件未被修改，请修复或另存备份后再打开`);
   if (nextCanvas === currentCanvas) return;
   if (currentCanvas && props.activateCanvas) {
     await props.activateCanvas(canvasId, signal);
@@ -383,8 +578,25 @@ async function applyCanvas(canvasId: string, directory: string, signal?: AbortSi
     const snapshot = await useWorkspaceFiles(directory).readTextSnapshot(nextCanvas.id);
     checkCanvasDirectory(directory, signal);
     nextCanvas.revision = snapshot.revision;
+    // ACT: 登记文档快照 revision，读调用回执据此回报同一份字节的版本，不再重读整份文件。
+    noteCanvasReadRevision(nextCanvas.id, snapshot.revision);
     if (!nextCanvas.flow) {
-      const { data, readOnly: futureVersion } = readCanvas(JSON.parse(snapshot.text));
+      let data: ReturnType<typeof readCanvas>["data"];
+      let futureVersion = false;
+      try {
+        const parsed = JSON.parse(snapshot.text);
+        ({ data, readOnly: futureVersion } = readCanvas(parsed));
+      } catch (error) {
+        // ACT: 列表阶段按首字段识别出的画布仍可能被截断/改坏；打开时失败要就地标成损坏，
+        // 保留文件名与原因，不能只报一句读取失败把用户留在空白画布上。
+        if (error instanceof SyntaxError) {
+          nextCanvas.corrupt = true;
+          nextCanvas.corruptReason = canvasCorruptReason(error);
+          canvases.value = [...canvases.value];
+          throw new Error(`画布「${nextCanvas.name}」无法解析：${nextCanvas.corruptReason}。原文件未被修改，请修复或另存备份后再打开`);
+        }
+        throw error;
+      }
       nextCanvas.readOnly = futureVersion;
       // 旧画布可能保存了临时导出进度，重新打开时任务已不存在。
       for (const node of data.nodes) if (node.type === "remote-videoNode" && node.data) delete node.data.exportProgress;
@@ -432,12 +644,14 @@ async function handleSwitchCanvas(canvasId: string) {
   try {
     await switchCanvas(canvasId);
   } catch (err) {
-    if (props.directory === directory) ElMessage.error(errorMessage(err, "切换画布失败"));
+    if (props.directory === directory) ElMessage.warning(errorMessage(err, "切换画布失败"));
   }
 }
 
 async function removeCanvas(canvas: Canvas) {
   if (canvas.readOnly) { ElMessage.warning("高版本画布已只读打开，不能删除"); return; }
+  // ACT: 损坏画布先保留现场，避免用户误删唯一可修复的原始文件。
+  if (canvas.corrupt) { ElMessage.warning("损坏画布不能从画布菜单删除；请先另存备份，再到“文档”面板处理原文件"); return; }
   if (busy.value || editingId.value !== null || !props.directory) return;
   const directory = props.directory;
   const id = canvas.id;
@@ -492,23 +706,28 @@ async function removeCanvas(canvas: Canvas) {
     });
     if (props.directory === directory) ElMessage.success("画布已删除");
   } catch (err) {
-    if (props.directory === directory) ElMessage.error(errorMessage(err, "删除画布失败"));
+    if (props.directory === directory) ElMessage.warning(errorMessage(err, "删除画布失败"));
   } finally {
     if (props.directory === directory) busy.value = false;
   }
 }
 
-async function createCanvasFile(directory: string, name?: string, signal?: AbortSignal) {
+async function createCanvasFile(directory: string, name?: string, signal?: AbortSignal, folder?: string, authority?: WorkspaceWriteAuthority) {
   if (name !== undefined) name = normalizeCanvasName(name);
   const files = useWorkspaceFiles(directory);
   const flow = { nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } };
+  // ACT: Agent 新建画布落在发起操作的那张画布所在目录；未指定时保持根目录。
+  const prefix = folder ? `${folder.replace(/\/+$/, "")}/` : "";
   for (let number = 1; ; number++) {
     checkCanvasDirectory(directory, signal);
     const canvasName = name ?? `画布${number}`;
-    const id = `${canvasName}.json`;
+    const id = `${prefix}${canvasName}.json`;
     try {
-      await files.writeJson(id, { easyvideogenCanvas: true, schemaVersion: canvasSchemaVersion, ...flow }, true);
-      return { id, name: canvasName, flow };
+      // ACT: 新建画布走能返回 revision 的快照写；空基线即排他新建，回执直接用本次写接口的版本。
+      const revision = await files.writeJsonSnapshot(id, { easyvideogenCanvas: true, schemaVersion: canvasSchemaVersion, ...flow }, "", authority);
+      noteCanvasDocumentRevision(id, revision);
+      rememberCanvasWriteRevision(authority?.opId, revision);
+      return { id, name: canvasName, flow, revision };
     } catch (err) {
       if (name !== undefined || !axios.isAxiosError<{ data?: { code?: string } }>(err) || err.response?.status !== 409 || err.response.data.data?.code !== "EEXIST") throw err;
     }
@@ -538,9 +757,14 @@ async function listCanvasEntries(directory: string, path = "", recursive = false
 async function listCanvases(directory: string, path = "", recursive = false, signal?: AbortSignal) {
   const files = useWorkspaceFiles(directory);
   const { entries, folders, empty } = await listCanvasEntries(directory, path, recursive, signal);
+  // ACT: 无法解析的 JSON 作为“损坏画布”保留在列表里（文件名+原因），不能静默过滤成“项目里没有画布”。
   const loaded = await Promise.all(entries.filter(entry => entry.type === "file" && /\.json$/i.test(entry.name)).map(async entry => {
-    if (!(await isCanvasFile(files, entry.path, signal))) return null;
-    return { id: entry.path, name: entry.name.slice(0, -5) };
+    const classification = await classifyCanvasFile(files, entry.path, signal);
+    if (classification.kind !== "canvas" && classification.kind !== "corrupt") return null;
+    const name = entry.name.slice(0, -5);
+    return classification.kind === "corrupt"
+      ? { id: entry.path, name, corrupt: true, corruptReason: classification.reason }
+      : { id: entry.path, name };
   }));
   return {
     canvases: loaded.filter(canvas => canvas !== null).sort((left, right) => left.name.localeCompare(right.name, "zh-CN", { numeric: true })),
@@ -549,11 +773,11 @@ async function listCanvases(directory: string, path = "", recursive = false, sig
   };
 }
 
-async function addCanvas(name?: string, signal?: AbortSignal): Promise<string> {
+async function addCanvas(name?: string, signal?: AbortSignal, folder?: string, authority?: WorkspaceWriteAuthority): Promise<string> {
   const directory = getCanvasDirectory(signal);
   busy.value = true;
   try {
-    const canvas = await createCanvasFile(directory, name, signal);
+    const canvas = await createCanvasFile(directory, name, signal, folder, authority);
     checkCanvasDirectory(directory);
     canvases.value = [...canvases.value, canvas];
     signal?.throwIfAborted();
@@ -578,7 +802,7 @@ async function handleAddCanvas() {
     busy.value = false;
     await editCanvas(canvas);
   } catch (err) {
-    if (props.directory === directory) ElMessage.error(errorMessage(err, "新增画布失败"));
+    if (props.directory === directory) ElMessage.warning(errorMessage(err, "新增画布失败"));
   } finally {
     if (props.directory === directory) busy.value = false;
   }
@@ -633,7 +857,7 @@ async function saveFolder(event?: Event) {
 
 function openItemMenu(event: MouseEvent, entry: CanvasEntry) {
   event.preventDefault();
-  if (pickerBusy.value || editingId.value !== null || folderDraft.value !== null || entry.draft) return;
+  if (pickerBusy.value || editingId.value !== null || folderDraft.value !== null || entry.draft || damagedCanvas(entry.path)) return;
   itemMenu.value?.handleClose();
   menuEntry.value = entry;
   moveVisible.value = false;
@@ -684,7 +908,7 @@ async function createMoveFolder() {
     });
     if (directory !== props.directory) return;
     await moveEntry(normalizeFolderName(value), true);
-  } catch (error) { if (error !== "cancel" && error !== "close") ElMessage.error(errorMessage(error, "创建文件夹失败")); }
+  } catch (error) { if (error !== "cancel" && error !== "close") ElMessage.warning(errorMessage(error, "创建文件夹失败")); }
 }
 
 async function handleItemCommand(command: string) {
@@ -742,28 +966,37 @@ function normalizeCanvasName(name: string, label = "画布") {
   return name;
 }
 
-async function renameCanvasFile(id: string, name: string, directory: string, signal?: AbortSignal) {
+async function renameCanvasFile(id: string, name: string, directory: string, signal?: AbortSignal, authority?: WorkspaceWriteAuthority) {
   checkCanvasDirectory(directory, signal);
   const canvas = canvases.value.find(item => item.id === id);
   if (!canvas) throw new Error("画布不存在，请重新获取画布列表");
   if (canvas.readOnly) throw new Error("高版本画布已只读打开，不能重命名");
+  if (canvas.corrupt) throw new Error("损坏画布不能重命名；请先另存备份，再修复或新建画布");
   name = normalizeCanvasName(name);
   if (name === canvas.name) return;
   const target = `${id.slice(0, id.lastIndexOf("/") + 1)}${name}.json`;
+  // ACT: Agent 改名统一走受控文件编排（预检/时间轴迁移/会话绑定同步/回滚），身份只透给真正的 rename。
   if (performFileAction) {
-    await performFileAction(directory, "rename", id, target);
+    await performFileAction(directory, "rename", id, target, "canvas", authority);
     checkCanvasDirectory(directory, signal);
     return;
   }
+  // ACT: 无编排器的独立使用兜底路径；产品内 Agent 改名必须走 performFileAction 的预检/时间轴迁移/绑定同步/回滚。
+  // ACT: 兜底路径仍用 rename 响应的 revised 登记本次写版本，不绕过编排新增任何路径。
   await props.flushSave(async () => {
     checkCanvasDirectory(directory, signal);
-    await useWorkspaceFiles(directory).rename(id, target);
+    const revised = await useWorkspaceFiles(directory).renameSnapshot(id, target, authority);
     checkCanvasDirectory(directory);
+    migrateCanvasReadRevisions(id, target);
+    if (revised) {
+      noteCanvasDocumentRevision(target, revised);
+      rememberCanvasWriteRevision(authority?.opId, revised);
+    }
     // 文件已改名时先更新保存路径，再响应取消，避免自动保存重新创建旧文件。
     if (activeCanvasId.value === id) activeCanvasId.value = target;
     if (newCanvasId.value === id) newCanvasId.value = target;
     if (editingId.value === id) editingId.value = target;
-    Object.assign(canvas, { id: target, name });
+    Object.assign(canvas, { id: target, name, ...(revised ? { revision: revised } : {}) });
     canvases.value = [...canvases.value];
     signal?.throwIfAborted();
   });
@@ -778,7 +1011,8 @@ function syncCanvasPath(previous: string, target: string) {
 
 function getCanvasRevision(id?: string) {
   const canvas = id ? canvases.value.find(item => item.id === id) : boundCanvas.value;
-  return canvas?.revision ?? "";
+  // ACT: 列表条目可能还没回填 revision（Agent 新建、冷启动直开）；退回会话内已知的读取版本，仍走条件写。
+  return canvas?.revision || knownCanvasRevision(canvas?.id ?? id) || "";
 }
 
 function isReadOnlyCanvas(id: string) {
@@ -788,13 +1022,15 @@ function isReadOnlyCanvas(id: string) {
 function setCanvasRevision(revision: string, id?: string) {
   const canvas = id ? canvases.value.find(item => item.id === id) : boundCanvas.value;
   if (canvas) canvas.revision = revision;
+  // ACT: 成功保存/重新加载登记当前落定版本，并作废保存前的读取值，读回执不会回报旧字节。
+  noteCanvasDocumentRevision(canvas?.id ?? id, revision);
 }
 
-async function renameCanvas(canvasId: string, name: string, signal?: AbortSignal) {
+async function renameCanvas(canvasId: string, name: string, signal?: AbortSignal, authority?: WorkspaceWriteAuthority) {
   const directory = getCanvasDirectory(signal);
   busy.value = true;
   try {
-    await renameCanvasFile(canvasId, name, directory, signal);
+    await renameCanvasFile(canvasId, name, directory, signal, authority);
   } finally {
     if (props.directory === directory) busy.value = false;
   }
@@ -835,7 +1071,7 @@ function syncDocumentNode(canvasId: string, nodeId: string, handleId: string, te
   else if (inline) (data.outputs ??= {})[handleId] = { dataType: "STRING", value: text };
 }
 
-defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, renameCanvas, syncCanvasPath, syncDocumentNode, getCanvasRevision, setCanvasRevision, loadError });
+defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, renameCanvas, syncCanvasPath, syncDocumentNode, getCanvasRevision, setCanvasRevision, loadError, backupDamagedCanvas });
 </script>
 
 <style lang="scss" scoped>
@@ -879,6 +1115,8 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
       padding-right: 4px;
 
       .folderIcon, .canvasIcon { flex-shrink: 0; color: var(--el-text-color-secondary); }
+      .damagedIcon { flex-shrink: 0; color: var(--el-color-warning); }
+      .damagedTag { flex-shrink: 0; color: var(--el-color-warning); font-size: 11px; }
       .entryName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
       .nameEditor { flex: 1; min-width: 0; }
       .selectedIcon { flex-shrink: 0; color: var(--el-color-primary); }
@@ -887,6 +1125,29 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
       &:hover, &:focus-within { .moreButton { opacity: 1; } }
       @media (hover: none) { .moreButton { opacity: 1; } }
     }
+  }
+
+  .branchCanvasSection {
+    margin-bottom: 6px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--el-border-color-lighter);
+
+    .branchCanvasTitle { color: var(--el-text-color-secondary); font-size: 12px; padding: 2px 4px 4px; }
+    .branchCanvasEntry {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 8px;
+      width: 100%;
+      margin: 0;
+      padding: 4px 8px;
+      font-weight: normal;
+      :deep(> span) { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+      .entryName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; text-align: left; }
+      .selectedIcon { flex-shrink: 0; color: var(--el-color-primary); }
+    }
+    .branchCanvasActive { color: var(--el-color-primary); }
+    .branchCanvasDetails { margin: 2px 0 0; padding-left: 8px; font-size: 12px; }
   }
 }
 
@@ -897,7 +1158,7 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
   .moveLabel { flex: 1; min-width: 132px; }
 }
 
-:global(.canvasActionMenu .deleteAction) { color: var(--el-color-danger); }
+:global(.canvasActionMenu .deleteAction) { color: var(--el-color-warning); }
 
 .moveDestinations {
   .el-button {

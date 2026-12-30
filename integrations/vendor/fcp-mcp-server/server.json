@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.DareDev256/fcpxml-mcp-server",
+  "title": "AI tools for Final Cut Pro (MCP server)",
+  "description": "AI tools for Final Cut Pro (MCP server): 15 grouped tools, 111 operations on FCPXML timelines.",
+  "version": "0.41.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "fcp-mcp-server",
+      "version": "0.41.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "FCP_PROJECTS_DIR",
+          "description": "Directory containing your FCPXML project files for auto-discovery",
+          "required": false
+        }
+      ]
+    }
+  ]
+}

@@ -40,6 +40,21 @@ export function activeVersion(entries: VersionEntry[] | undefined): VersionEntry
   return entries?.find(item => item.state === "active");
 }
 
+function sameMediaPath(left: unknown, right: unknown) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const normalize = (path: string) => path.replaceAll("\\", "/").replace(/^\.?\//, "");
+  return normalize(left) === normalize(right);
+}
+
+/** 生成成功必须以当前采用版本落到同一产物为准；只有 outputs 不能算写回完成。 */
+export function requireActiveMediaVersion(data: { versions?: VersionEntry[] }, url: string) {
+  const active = activeVersion(data.versions);
+  if (!active || !sameMediaPath(active.media?.url, url)) {
+    throw new Error("当前画布没有与本次产物一致的采用版本");
+  }
+  return active;
+}
+
 const archivedLimit = 10;
 
 // ACT: 台账只保留最近 10 条 archived，更早版本的媒体文件仍留在磁盘，只是台账不再引用；需要更长历史时调大 archivedLimit。

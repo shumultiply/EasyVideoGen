@@ -82,8 +82,8 @@ export async function hasBlackFrame(
     const lumas: (number | undefined)[] = [];
     for (const sample of sampleSeconds) lumas.push(await averageLuma(factory, input.path, output.path, sample, signal));
     // ACT: limited-range（YUV 视频标准）黑电平是 16、full-range 是 0，阈值取 16（含）才能同时覆盖两者。
-    // 已知上限：编码器抖动可能让纯黑的 YAVG 落在 17 附近而漏检；彻底做法是用 ffprobe 读 color_range 后按范围分别取阈值（16/0），本轮不做。
-    // 阈值不再往下调是为了满足「正常素材连续 5 次不误报」的验收；正常暗场画面的 YAVG 通常远高于 16。
+    // 已知上限：编码器抖动可能让纯黑的 YAVG 落在 17 附近而漏检；彻底做法是用 ffprobe 读 color_range 后按范围分别取阈值（16/0），暂不实现。
+    // 阈值不再往下调：正常素材连续 5 次检查都不应误报；正常暗场画面的 YAVG 通常远高于 16。
     return lumas.length > 0 && lumas.every(luma => luma !== undefined && luma <= blackLumaThreshold);
   } finally {
     await unlink(output.path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });

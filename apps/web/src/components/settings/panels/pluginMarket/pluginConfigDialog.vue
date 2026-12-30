@@ -1,7 +1,7 @@
 <template>
   <el-dialog v-model="visible" :title="`${plugin.displayName}配置`" width="min(520px, 94vw)" alignCenter appendToBody destroyOnClose :closeOnClickModal="false" :closeOnPressEscape="!saving" :showClose="!saving" @closed="formApi = undefined">
     <form-create v-model="formValues" v-model:api="formApi" :rule="formRules" :option="formOptions" />
-    <el-alert v-if="configError" :title="configError" type="error" :closable="false" showIcon />
+    <el-alert v-if="configError" :title="configError" type="warning" :closable="false" showIcon />
     <template #footer>
       <el-button :disabled="saving" @click="visible = false">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="!canManage || !formApi" @click="saveConfig">保存</el-button>

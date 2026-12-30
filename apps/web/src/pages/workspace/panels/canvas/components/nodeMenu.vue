@@ -314,7 +314,7 @@ async function handleCommand(command: unknown) {
     try {
       await batchHistory(() => runCommand(command));
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : "画布操作失败");
+      ElMessage.warning(error instanceof Error ? error.message : "画布操作失败");
     }
     return;
   }
@@ -428,7 +428,7 @@ async function deleteSelection(selection = selectedNodes.value) {
     menu.value?.handleClose();
   } catch (error) {
     const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
-    ElMessage.error(message || (error instanceof Error ? error.message : "删除选中节点失败"));
+    ElMessage.warning(message || (error instanceof Error ? error.message : "删除选中节点失败"));
   } finally {
     selectedNodes.value = selectedNodes.value.filter((node) => flow.findNode(node.id) === node);
     deleting.value = false;

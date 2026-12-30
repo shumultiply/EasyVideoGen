@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { chainMethods, queryMethods, runMethods } from "@easyvideogen/ffmpeg/remote";
+import { parseMeasuredLoudness, parseSceneTimes, parseSilence } from "./analysis";
 import type { ToolPlugin } from "@easyvideogen/tools-scaffold/runtime";
 
 const configSchema = z.strictObject({});
@@ -27,6 +28,17 @@ const processSchema = z.strictObject({
     undefinedArgs: z.array(z.number().int().nonnegative()).optional(),
   }).default({ method: "run", args: [] }).describe("最后执行的方法，默认 run；也可 save、screenshots、concat 或查询编码器、格式、滤镜等"),
 });
+
+const silenceSchema = z.strictObject({
+  path: z.string().min(1).describe("工作区音频/视频文件"),
+  noiseDb: z.number().min(-80).max(-5).default(-35).describe("低于该分贝视为静音，默认 -35dB"),
+  minSeconds: z.number().min(0.1).max(60).default(0.5).describe("最短静音区间，默认 0.5s"),
+});
+const scenesSchema = z.strictObject({
+  path: z.string().min(1).describe("工作区视频文件"),
+  threshold: z.number().min(0.01).max(0.9).default(0.3).describe("场景变化阈值，越大切换越少，默认 0.3"),
+});
+const loudnessSchema = z.strictObject({ path: z.string().min(1).describe("工作区音频/视频文件") });
 
 const extractFramesSchema = z.strictObject({
   path: z.string().min(1).describe("工作区视频文件，相对路径"),
@@ -62,6 +74,33 @@ const plugin: ToolPlugin = {
       return details;
     }
 
+    /** 运行只读分析滤镜：输出到 null，解析 FFmpeg stderr；不写工作区文件。 */
+    async function analyze(path: string, args: string[], signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const factory = await context.ffmpeg(signal);
+      return new Promise<string>((resolve, reject) => {
+        let stderr = "";
+        let settled = false;
+        const finish = (error?: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", abort);
+          if (error) reject(signal?.aborted ? signal.reason : error);
+          else resolve(stderr);
+        };
+        const command = factory().input(path)
+          .outputOptions([...args, "-f", "null"])
+          .output("-")
+          .on("stderr", line => { stderr += `${line}\n`; })
+          .on("error", (_error, _stdout, _stderr) => finish(_error))
+          .on("end", () => finish());
+        const abort = () => command.kill("SIGKILL");
+        signal?.addEventListener("abort", abort, { once: true });
+        command.run();
+        if (signal?.aborted) abort();
+      });
+    }
+
     async function execute(request: z.infer<typeof processSchema>, signal?: AbortSignal) {
       const details = await runChain(request, signal);
       return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
@@ -92,13 +131,57 @@ const plugin: ToolPlugin = {
         return execute(processSchema.parse(params), signal);
       },
     }, {
+      name: "detectSilence",
+      label: "检测静音区间",
+      description: "用 FFmpeg silencedetect 读取工作区音频/视频，返回静音区间（秒）、总静音时长与最长区间；只读，不写文件。用于自动去除停顿、检查配音是否缺失或交付前静音核验。",
+      promptSnippet: "检测媒体中的静音区间；先确认阈值和最短区间，再据此建议剪辑。",
+      promptGuidelines: ["结果只是检测事实；是否剪掉由用户目标与上下文决定，不自动删除片段。"],
+      parameters: z.toJSONSchema(silenceSchema, { io: "input", target: "draft-07" }),
+      executionMode: "sequential",
+      async execute(_id, params, signal) {
+        const { path, noiseDb, minSeconds } = silenceSchema.parse(params);
+        const stderr = await analyze(path, ["-vn", "-af", `silencedetect=noise=${noiseDb}dB:d=${minSeconds}`], signal);
+        const result = parseSilence(stderr);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: result };
+      },
+    }, {
+      name: "detectScenes",
+      label: "检测场景切换",
+      description: "用 FFmpeg scene 分数读取工作区视频，返回场景切换时间点（秒）与数量；只读，不写文件。用于参考片拆解、自动分镜或检查剪辑点。",
+      promptSnippet: "检测视频场景切换点，用于分镜、参考片拆解或检查剪辑节奏。",
+      promptGuidelines: ["阈值越大切换越少；先用默认 0.3，必要时再调整并说明取舍。"],
+      parameters: z.toJSONSchema(scenesSchema, { io: "input", target: "draft-07" }),
+      executionMode: "sequential",
+      async execute(_id, params, signal) {
+        const { path, threshold } = scenesSchema.parse(params);
+        const stderr = await analyze(path, ["-an", "-vf", `select='gt(scene,${threshold})',showinfo`], signal);
+        const times = parseSceneTimes(stderr);
+        const result = { times, count: times.length };
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: result };
+      },
+    }, {
+      name: "analyzeLoudness",
+      label: "测量响度",
+      description: "用 FFmpeg volumedetect 读取工作区音频/视频，返回平均/峰值分贝；只读，不写文件。用于交付前响度核验与静音误判复核。",
+      promptSnippet: "测量媒体平均/峰值响度，用于核对是否静音或过响。",
+      promptGuidelines: ["响度不是听感质量结论；需要更严格的 LUFS 时说明当前工具只提供 volumedetect。"],
+      parameters: z.toJSONSchema(loudnessSchema, { io: "input", target: "draft-07" }),
+      executionMode: "sequential",
+      async execute(_id, params, signal) {
+        const { path } = loudnessSchema.parse(params);
+        const stderr = await analyze(path, ["-vn", "-af", "volumedetect"], signal);
+        const result = parseMeasuredLoudness(stderr);
+        // ACT: 缺 mean/max 表示响度检测未知（无音轨或输出不完整）；不能返回空对象让调用方当成“静音”。
+        if (!result) throw Object.assign(new Error("volumedetect 未输出完整的 mean/max 响度（文件可能没有音轨或检测失败）；响度检测未知，不能据此判断是否静音"), { code: "FFMPEG_LOUDNESS_UNKNOWN" });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: result };
+      },
+    }, {
       name: "extractFrames",
       label: "抽取视频帧",
-      description: "按秒计时间点从工作区视频抽取 PNG 静帧，每个时间点一张，按 times 顺序命名 <prefix>_<序号>.png。输出目录必须已存在；逐张真实写文件并返回路径，失败直接报错。",
-      promptSnippet: "从视频按时间点抽取静帧，用于检查画面、交界面或封面。",
+      description: "按实际时间点抽帧，使用 read 查看画面。",
+      promptSnippet: "按实际时间点抽帧，并用 read 查看画面。",
       promptGuidelines: [
-        "检查生成结果时用 extractFrames 取 2-4 个时间点（含首尾）的静帧，再用 read 查看图片；不要凭文件名、时长或提示词判断画面内容。",
-        "不要为取帧手写 seekInput/frames/output 链；需要滤镜或转码时再用 ffmpeg。",
+        "检查生成结果时取含首尾的 2–4 个时间点并 read；不要凭文件名或时长判断画面。",
       ],
       parameters: z.toJSONSchema(extractFramesSchema, { io: "input", target: "draft-07" }),
       executionMode: "sequential",

@@ -1,5 +1,5 @@
 import { $ } from "bun";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "@easyvideogen/file";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "@easyvideogen/file";
 import { file } from "@easyvideogen/file/bun";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -20,6 +20,22 @@ if ((!isMac || !["x64", "arm64"].includes(process.arch)) && (process.platform !=
 }
 
 const projectDir = resolve(import.meta.dirname, "../../..");
+
+// ACT: Intel 的 Developer ID 签名/公证能力尚未验证（compat/macIntel 仍 codesign/notarize=false）。
+// 仅注入 ELECTROBUN_* 凭据不代表产物已签名/已公证，正式渠道必须以实测验证证据文件为准；内部测试显式 ALLOW_UNSIGNED=1。
+// 证据文件为 compat/macIntel/verified-macX64.txt，内容至少包含 arch=macX64 与 verifiedAt=<ISO8601 UTC> 两行。
+if (isMac && process.arch === "x64" && process.env.ALLOW_UNSIGNED !== "1") {
+  const evidencePath = join(projectDir, "compat/macIntel/verified-macX64.txt");
+  const evidence = existsSync(evidencePath) ? readFileSync(evidencePath, "utf8") : "";
+  const verified = /^arch=macX64$/m.test(evidence) && /^verifiedAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m.test(evidence);
+  if (!verified)
+    throw new Error("Intel macOS 正式发布需要已验证证据 compat/macIntel/verified-macX64.txt（arch=macX64 与 verifiedAt）。compat/macIntel 当前关闭 codesign/notarize，正式渠道阻塞；仅内部测试可显式设置 ALLOW_UNSIGNED=1。");
+  const developerId = process.env.ELECTROBUN_DEVELOPER_ID;
+  const notarization = [process.env.ELECTROBUN_APPLEAPIKEY, process.env.ELECTROBUN_APPLEAPIISSUER, process.env.ELECTROBUN_APPLEAPIKEYPATH];
+  if (!developerId || notarization.some(value => !value))
+    throw new Error("已找到 Intel 验证证据，但缺少 ELECTROBUN_DEVELOPER_ID 或公证凭据，无法完成 Developer ID 签名/公证；已停止创建发布快照。");
+}
+
 const platform = isMac ? "macos" : "win";
 const targetFolder = isMac ? process.arch === "x64" ? "macX64" : "macArm64" : "";
 const releasesDir = join(projectDir, "build/desktop/releases", targetFolder);

@@ -1,6 +1,6 @@
 import type { FfmpegFactory } from "@easyvideogen/ffmpeg";
 import { readFile, rm } from "@easyvideogen/file";
-import { mediaTimeToSeconds, type Timeline, type TimelineClip } from "@easyvideogen/node-shared/timeline";
+import { clipText, mediaTimeToSeconds, type Timeline, type TimelineClip } from "@easyvideogen/node-shared/timeline";
 import { t } from "@/lib/i18n";
 import { listMediaTaskBriefs, type MediaTaskBrief } from "@/utils/media/tasks";
 import type { TimelineAssetResolution } from "@/utils/media/timelineExport";
@@ -137,7 +137,7 @@ export async function writeTimelineReviewSheet(options: {
           shotId,
           kind: t`文字`,
           still: "",
-          prompt: clip.name?.trim() || t`（无正文）`,
+          prompt: clipText(clip).trim() || t`（无正文）`,
           params: `${mediaTimeToSeconds(clip.duration).toFixed(1)}s`,
           amount,
         });

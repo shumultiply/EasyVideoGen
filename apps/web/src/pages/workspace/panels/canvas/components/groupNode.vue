@@ -103,7 +103,7 @@ function startResize(event: PointerEvent, corner: ResizeCorner) {
   });
   void (batchHistory ? batchHistory(action) : action()).catch(error => {
     finishResize();
-    ElMessage.error(error instanceof Error ? error.message : "分组缩放失败");
+    ElMessage.warning(error instanceof Error ? error.message : "分组缩放失败");
   });
 }
 

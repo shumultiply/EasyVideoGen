@@ -1,6 +1,6 @@
 ## A9. 分段提示词模板（按模型路由）
 
-A9 只定义**最终交付外壳**，不改变 A2–A8 的任何执行逻辑。模板由 A0.2 解析出的实际模型决定，不按静态默认值决定。
+A9 只定义**最终交付外壳**，不改变 A2–A8 的任何执行逻辑。模板由 workflow 技能主流程第 4 步「解析真实模型」得到的实际模型决定，不按静态默认值决定。
 
 **模板选择表：**
 
@@ -12,7 +12,7 @@ A9 只定义**最终交付外壳**，不改变 A2–A8 的任何执行逻辑。�
 | Wan | `wan3.0-video`、`wan2.7-t2v` | `wan3.0-video`：text / singleImage / startEndRequired / imageReference:10、videoReference:5、audioReference:5，2–30s；`wan2.7-t2v`：仅 text，2–15s | A9.4 |
 | 其他 | 不在以上 family 的视频模型 | 按描述符实际 mode、参考上限、时长/分辨率选择；没有专用模板时用通用结构 | A9.5 |
 
-**选择顺序：**先按 A0.2 定 `providerId/modelId`，再按 family 进入对应小节；同一 family 内按实际 `mode` 选择变体。时长、分辨率、比例与参考数量只取描述符允许值，模板示例中的数字不得覆盖真实能力。分辨率示例统一写作“按能力表原样（大小写敏感）”，实际值须保留能力表中的大小写。
+**选择顺序：**先按 workflow 技能主流程第 4 步「解析真实模型」确定 `providerId/modelId`，再按 family 进入对应小节；同一 family 内按实际 `mode` 选择变体。时长、分辨率、比例与参考数量只取描述符允许值，模板示例中的数字不得覆盖真实能力。分辨率示例统一写作“按能力表原样（大小写敏感）”，实际值须保留能力表中的大小写。
 
 ### A9.0 共用必填槽位与密度分级
 
@@ -82,7 +82,7 @@ A9.1、A9.2、A9.3、A9.4、A9.5 共用同一套槽位内核，模型差异只�
 
 **负面词处理：**优先把失败模式改写为正向要求；仅当模型描述符支持通用负面词时，附加通用负面词清单，不使用未经声明的厂商专属字段。固定镜头是九家厂商都支持的能力，正确写法是“本镜明确固定机位”或“本镜只保留一种运镜”，不是“禁止镜头运动”。
 
-**交付衔接：**A9 产出的是 ShotIR 与审阅要点，不是 `generateVideo` 的 `prompt` 参数，也不是手写正文。正式正文必须调用文本节点的 `node:compileShotPrompt`，用本次提交的同一份 ShotIR 编译；该函数会保存 `sourceVersion=2`、`shotPlanHash`、`promptHash`，并绑定本次编译的 `mode`、`providerId`、`modelId`、`adapter.prompt/revision`、首帧条件与角色图片槽位签名，自动加入 `<!-- easyvideogen:final-prompt -->` 标记。调用时必须传目标视频节点的真实 mode 与同一组 providerId/modelId；图生视频传首帧模式并传 `hasStartFrame=true`，只有真实存在首帧时才允许删减外观、场景与光色，`startFrameOptional` 的单张尾帧必须传 `hasStartFrame=false`；全参考模式必须传与本次提交一致的 `subjectImageSlots`。编译不是用户确认；用 flow edge 连到目标 videoGenerationNode 的 `in` 输入端口后，最终 Prompt（含本次引用绑定与角色图片槽位）会在生成确认卡中完整展示，用户明确批准后才计费。带 `targetNodeId` 生成时，只有 shotPlanHash 与当前 ShotIR 一致、且 mode/providerId/modelId、首帧条件、adapter 与角色槽位都与本次提交一致的同源节点才可作为最终 Prompt 来源（正文被修改、槽位或模型变化会失效并重新编译）；一个目标节点只接一个同源节点，多个可读文本节点直接报错；一个同源节点加普通文本时只使用同源节点。`upstreamText` 的 auto 在有匹配同源正文时使用，没有时由 ShotIR 编译；always 必须有同源正式正文，否则返回 UPSTREAM_PROMPT_STALE，未传 `targetNodeId` 也报错；never 不读。重复入边按节点与正文去重。ShotIR 的机位、持手与道具持有人必须与 A9 正文同源，提交入口会一起校验。没有文本节点时先创建并用 `node:compileShotPrompt` 生成正文，再按节点实际配置核对 providerId/modelId/mode/duration/resolution/ratio。详见画布执行（见 workflow 技能的 references/canvasExecution.md，按 available_skills 定位）。
+**交付衔接：** A9 产出的是 ShotIR 与审阅要点，不是手写正文，也不是直接填进 `prompt` 的供应商协议。正式 A9 正文不能手写：把同一份 ShotIR 作为 `shotPlan` 交给 `generateVideo`/`generateMediaBatch`；需要文本节点复用、预览或同源正文时，再用 `node:compileShotPrompt` 编译同一份 ShotIR 并连到目标 videoGenerationNode 的 `in` 输入端口。字段、同源签名、`upstreamText`、节点参数核对与用户确认规则以工具说明、schema 和系统提示为准。
 
 如果 A9 的表达方式与 A2–A8、A11–A12 的执行规则发生冲突，以执行规则为准。
 

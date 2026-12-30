@@ -117,6 +117,18 @@ export function getDesktopRuntime(req: Request): DesktopRuntime {
   return req.app.locals.desktop;
 }
 
+// ACT: 应用内更新是否可用必须由宿主显式声明，不能只看 downloadUpdate/applyUpdate 函数是否存在：
+// Windows 未配置更新签名公钥时函数仍在，但检查会永远失败。能力态 disabled 必须显式返回并展示原因。
+function updateSupported(updater: DesktopRuntime["updater"]) {
+  const capability = updater.updateCapability?.();
+  return capability ?? { supported: typeof updater.downloadUpdate === "function" && typeof updater.applyUpdate === "function" };
+}
+
+function assertUpdateSupported(updater: DesktopRuntime["updater"]) {
+  const capability = updateSupported(updater);
+  if (!capability.supported) throw Object.assign(new Error(capability.reason || "当前客户端不支持应用内更新，请下载安装包。"), { status: 400 });
+}
+
 export async function getDesktopUpdate(req: Request): Promise<updateSnapshot> {
   const { updater } = getDesktopRuntime(req);
   const state = getDesktopState(req);
@@ -129,8 +141,9 @@ export async function getDesktopUpdate(req: Request): Promise<updateSnapshot> {
   const applyError = state.applyingUpdate && state.updateHandoffComplete ? update?.error : undefined;
   const installFailure = getInstallFailure(local, applyError);
   if (applyError) state.applyingUpdate = false;
-  // ACT: 安装失败跨重启保留，不被切换更新源或普通联网错误覆盖。
-  const error = installFailure?.message || (state.lastBaseUrl === updateBaseUrl ? state.updateError || (validUpdate ? update?.error || "" : "") : "") || update?.installError || "";
+  const capability = updateSupported(updater);
+  // ACT: 安装失败跨重启保留，不被切换更新源或普通联网错误覆盖；能力态 disabled 的原因必须显式返回。
+  const error = installFailure?.message || (capability.supported ? "" : capability.reason || "当前客户端不支持应用内更新，请下载安装包。") || (state.lastBaseUrl === updateBaseUrl ? state.updateError || (validUpdate ? update?.error || "" : "") : "") || update?.installError || "";
   return {
     version, channel, hash,
     latestVersion: validUpdate ? update?.version || "" : "",
@@ -140,13 +153,14 @@ export async function getDesktopUpdate(req: Request): Promise<updateSnapshot> {
     updateAvailable: !installFailure && validUpdate && (update?.updateAvailable ?? false),
     updateReady: !installFailure && validUpdate && (update?.updateReady ?? false),
     updating: state.downloadingUpdate || state.applyingUpdate,
-    canUpdate: typeof updater.downloadUpdate === "function" && typeof updater.applyUpdate === "function",
+    canUpdate: capability.supported,
     updateProgress: state.downloadingUpdate && validUpdate ? update?.updateProgress ?? state.updateProgress : undefined,
   };
 }
 
 export async function checkDesktopUpdate(req: Request): Promise<void> {
   const { updater } = getDesktopRuntime(req);
+  assertUpdateSupported(updater);
   const state = getDesktopState(req);
   if (state.checkingUpdate || state.downloadingUpdate || state.applyingUpdate)
     throw Object.assign(new Error("更新操作正在执行，请稍后再试。"), { status: 409 });
@@ -170,6 +184,7 @@ export async function checkDesktopUpdate(req: Request): Promise<void> {
 
 export async function downloadDesktopUpdate(req: Request): Promise<void> {
   const { updater } = getDesktopRuntime(req);
+  assertUpdateSupported(updater);
   const state = getDesktopState(req);
   if (!updater.downloadUpdate || !updater.applyUpdate)
     throw Object.assign(new Error("当前客户端不支持应用内更新，请下载安装包。"), { status: 400 });
@@ -215,6 +230,7 @@ export async function downloadDesktopUpdate(req: Request): Promise<void> {
 
 export async function applyDesktopUpdate(req: Request): Promise<void> {
   const { updater } = getDesktopRuntime(req);
+  assertUpdateSupported(updater);
   const state = getDesktopState(req);
   if (!updater.downloadUpdate || !updater.applyUpdate)
     throw Object.assign(new Error("当前客户端不支持应用内更新，请下载安装包。"), { status: 400 });

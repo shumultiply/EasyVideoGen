@@ -15,6 +15,8 @@ export default Router().put("/", validateFields({
   thinkingLevel: z.enum(thinkingLevels).optional(),
 }), async (req, res) => {
   if (!u.workspace.isLocalWorkspaceRequest(req)) return res.status(403).json(error("请在桌面端或服务器本机管理 A2A 设置", null, 403));
+  // ACT: A2A 管理入口与 settings 写接口保持同一管理主体校验，避免只凭常量头修改对外入口令牌。
+  u.mcpControl.assertManagementRequest(req);
   const { enabled, providerId, modelId, thinkingLevel } = req.body;
   let directory = req.body.directory as string;
   // ACT: 关闭入口不依赖旧目录或模型仍存在；重新开启时再次严格校验。

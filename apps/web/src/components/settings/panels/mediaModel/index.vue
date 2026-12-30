@@ -1,6 +1,10 @@
 <template>
   <div v-if="loaded" class="providerList">
-    <div class="itemList">
+    <el-alert v-if="loadError" :title="loadError" type="warning" :closable="false" showIcon />
+    <div v-if="loadError" class="providerActions">
+      <el-button class="addButton" :loading="loadingProviders" @click="loadProviders">重试</el-button>
+    </div>
+    <div v-if="providers.length" class="itemList">
       <el-card v-for="item in sortedProviders" :key="item.fileName" class="providerItem" shadow="never">
         <div class="providerHeader">
           <div v-if="item.icon" class="providerMark" aria-hidden="true">
@@ -13,7 +17,7 @@
             <el-text class="providerId" size="small" type="info" :title="item.fileName">{{ item.fileName }}</el-text>
           </div>
         </div>
-        <el-alert v-if="item.loadError" :title="item.loadError" type="error" :closable="false" showIcon />
+        <el-alert v-if="item.loadError" :title="item.loadError" type="warning" :closable="false" showIcon />
         <div class="providerFooter">
           <div class="providerMeta">
             <el-tag v-if="item.version" size="small" type="info" effect="plain">v{{ item.version }}</el-tag>
@@ -24,13 +28,13 @@
             <el-button v-if="item.modelsUrl || item.discovery" text :icon="IconDownload" :loading="fetchingFile === item.fileName" :disabled="!!fetchingFile || !!deletingFile || !!item.loadError || !item.revision || !modelsVisible(item)" @click="fetchModels(item)">获取模型</el-button>
             <el-button text :icon="IconEdit" :disabled="!!fetchingFile || !!deletingFile || !!item.loadError" @click="editProvider(item)">编辑模型</el-button>
             <el-popconfirm title="确定删除此供应商及其模型？" confirmButtonText="删除" cancelButtonText="取消" @confirm="deleteProvider(item)">
-              <template #reference><el-button text type="danger" :icon="IconTrash" :loading="deletingFile === item.fileName" :disabled="!!fetchingFile || !!deletingFile || !item.revision">删除</el-button></template>
+              <template #reference><el-button text type="warning" :icon="IconTrash" :loading="deletingFile === item.fileName" :disabled="!!fetchingFile || !!deletingFile || !item.revision">删除</el-button></template>
             </el-popconfirm>
           </el-space>
         </div>
       </el-card>
     </div>
-    <div class="providerActions">
+    <div v-if="!loadError" class="providerActions">
       <el-button class="addButton" :icon="IconPlus" @click="openAdd">添加供应商</el-button>
     </div>
     <component :is="addProviderDialog" v-model="addDialogVisible" @added="saveProviderItem" />
@@ -50,7 +54,8 @@ import { invalidateNodeModels } from "@easyvideogen/nodes-scaffold/nodeAi";
 
 type MediaModelType = "image" | "video";
 
-const { visible = true, modelType } = defineProps<{ visible?: boolean; modelType: MediaModelType }>();
+// ACT: 可见性由外层面板控制，本组件只读 modelType；保留 visible 声明以兼容调用方。
+const { modelType } = defineProps<{ visible?: boolean; modelType: MediaModelType }>();
 const addProviderDialog = shallowRef<Component>();
 const editProviderDialog = shallowRef<Component>();
 const providers = ref<MediaProvider[]>([]);
@@ -58,6 +63,8 @@ const sortedProviders = computed(() => providers.value
   .filter(item => !item.models.length || typeModels(item).length > 0)
   .sort((a, b) => a.label.localeCompare(b.label)));
 const loaded = ref(false);
+const loadError = ref("");
+const loadingProviders = ref(false);
 const addDialogVisible = ref(false);
 const editorVisible = ref(false);
 const editingProvider = ref<MediaProvider>();
@@ -97,13 +104,25 @@ onBeforeUnmount(() => {
 
 async function loadProviders() {
   const request = ++loadRequest;
+  loadingProviders.value = true;
   try {
     const { data } = await axios.get<{ data: MediaProvider[] }>("/api/providers/media/list");
-    if (request === loadRequest) providers.value = data.data;
+    if (!Array.isArray(data.data)) throw new Error("媒体供应商列表格式不正确");
+    // ACT: 只有确认读到列表才清空错误，重试期间保留失败提示，避免闪回正常空态。
+    if (request === loadRequest) {
+      providers.value = data.data;
+      loadError.value = "";
+    }
   } catch (error) {
-    if (request === loadRequest) ElMessage.error(axios.isAxiosError(error) ? error.response?.data?.message || error.message : "读取媒体供应商失败");
+    if (request === loadRequest) {
+      loadError.value = "读取媒体供应商失败，请检查网络或服务状态后重试";
+      console.warn("读取媒体供应商失败：", error);
+    }
   } finally {
-    if (request === loadRequest) loaded.value = true;
+    if (request === loadRequest) {
+      loaded.value = true;
+      loadingProviders.value = false;
+    }
   }
 }
 
@@ -132,7 +151,7 @@ async function fetchModels(provider: MediaProvider) {
     if (data.data.discoveryNotice) ElMessage.info(data.data.discoveryNotice);
     else ElMessage.success("模型列表已更新");
   } catch (error) {
-    ElMessage.error(axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : "获取模型失败，请重试");
+    ElMessage.warning(axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : "获取模型失败，请重试");
   } finally { fetchingFile.value = ""; }
 }
 
@@ -155,7 +174,7 @@ async function deleteProvider(provider: MediaProvider) {
     });
   } catch (error) {
     const message = axios.isAxiosError(error) ? error.response?.data?.message || error.message : error instanceof Error ? error.message : translate("删除失败，请重试");
-    ElMessage.error(deleted ? `供应商已删除，但相关连接配置清理失败：${message}` : message);
+    ElMessage.warning(deleted ? `供应商已删除，但相关连接配置清理失败：${message}` : message);
   } finally { deletingFile.value = ""; }
 }
 

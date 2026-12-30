@@ -82,6 +82,8 @@ function speakerLabel(speakers: Map<string, number>, speaker: string) {
 }
 
 function h3Dialogue(ir: ShotIr, speakers: Map<string, number>, line: ShotIr["audio"]["dialogue"][number]) {
+  // ACT: 位置参数由调用点固定；台词句不需要整份 IR，显式忽略以保留调用形状。
+  void ir;
   const language = /[\u3400-\u9fff]/.test(line.text) ? "Chinese" : "English";
   return `${line.speaker} ${speakerLabel(speakers, line.speaker)} says: <d>[${language}] ${line.text}</d>`;
 }

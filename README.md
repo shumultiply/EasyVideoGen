@@ -70,7 +70,9 @@ flowchart LR
 
 ### 1. 安装与首次启动
 
-1. 安装对应系统的 EasyVideoGen
+1. 安装对应系统的 EasyVideoGen：
+   - **Windows**：运行 `EasyVideoGen-<版本>-Setup.exe`；
+   - **macOS**：打开 DMG，将 `EasyVideoGen.app` 拖入「应用程序」；
 2. 启动应用。
 3. 在「设置 → 模型供应商」中配置你自己的文本、图片或视频模型。
    不同模型需要的 API Key 和能力不同，按页面提示填写。

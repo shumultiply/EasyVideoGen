@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 
+export { keepMacWebViewsActive } from "./macWebView";
+
 export async function showNativeSplash(assetDir: string, onClose: () => void) {
   if (process.platform === "win32" && process.arch === "x64") {
     // ACT: Win32 窗口与消息循环都归 Worker 所有，主线程加载服务/WebView2 时动画仍能响应。

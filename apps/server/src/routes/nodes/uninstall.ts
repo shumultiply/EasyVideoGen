@@ -9,6 +9,8 @@ import { error, success } from "@/lib/responseFormat";
 const router = Router();
 
 export default router.delete("/", validateFields({ name: z.string().regex(/^[a-z][a-zA-Z0-9]*$/) }), async (req, res) => {
+  // ACT: 全局管理中间件之外的兜底守卫，单独挂载/复用时也不能绕过管理凭证。
+  u.mcpControl.assertManagementRequest(req);
   const nodesDirectory = resolve(dirname(u.conf.path), "nodes");
   const filePath = resolve(nodesDirectory, `${req.body.name}.umd.js`);
   const markerPath = resolve(nodesDirectory, `${req.body.name}.disabled`);

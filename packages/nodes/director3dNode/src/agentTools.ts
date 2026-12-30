@@ -1,5 +1,6 @@
 import { z, type NodeAiTool } from "@easyvideogen/nodes-scaffold/runtime";
 import { sceneSchema, type SceneDocument } from "./scene";
+import { assertDirectorDraftLimits } from "./directorDraftLimits";
 import { directorPlanSchema, type DirectorPlan, type DirectorPlanItem } from "./sceneAnimation";
 
 const pathSchema = z.array(z.union([
@@ -24,11 +25,15 @@ const operationSchema = z.strictObject({
   value: z.json().optional(),
 });
 const editSchema = z.strictObject({ operations: z.array(operationSchema).min(1).max(100) });
+export { editSchema as directorDraftEditSchema };
+export type DirectorDraftEditOperation = z.infer<typeof operationSchema>;
+export type DirectorDraftDocument = { scene: SceneDocument; plan: Partial<DirectorPlan> };
 type Draft = { scene: SceneDocument; plan: Partial<DirectorPlan> };
 type Path = z.infer<typeof pathSchema>;
 
 function checkSize(value: unknown) {
-  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > 500000) throw new Error("草稿或工具参数超过 500 KB，请精简场景或关键帧");
+  // 限额与字段定位集中在公开模块，工具与发现结果使用同一份口径。
+  assertDirectorDraftLimits({ operations: Array.isArray((value as { operations?: unknown[] }).operations) ? (value as { operations: unknown[] }).operations : [], document: value });
 }
 
 function readPath(value: unknown, path: Path): unknown {
@@ -91,16 +96,55 @@ function validateDraft(draft: Draft, complete = false) {
     || (issue.code === "custom" && issue.path[0] === "cameraFrames" && draft.plan.cameraFrames?.length === 0)
   );
   const invalid = complete ? issues : issues.filter(issue => !incomplete(issue));
-  if (invalid.length) throw new Error(invalid.slice(0, 8).map(issue => `plan.${issue.path.join(".")}：${issue.message}`).join("\n"));
+  if (invalid.length) {
+    // ACT: 机位帧时间问题映射到具体帧位置，提交前就能定位越界/乱序/首帧非零。
+    const duration = typeof draft.plan.duration === "number" ? draft.plan.duration : undefined;
+    const frames = draft.plan.cameraFrames ?? [];
+    const invalidIndex = frames.findIndex((frame, index) =>
+      (index === 0 && frame.time !== 0)
+      || (duration !== undefined && frame.time > duration)
+      || (index > 0 && frame.time < frames[index - 1]!.time));
+    if (invalidIndex >= 0 && issues.some(issue => issue.path[0] === "cameraFrames")) {
+      throw Object.assign(new Error(`机位帧时间无效：第 ${invalidIndex + 1} 帧时间必须从 0 开始、按升序且不超过方案时长`), {
+        code: "invalidTime", status: 400, fieldPath: ["cameraFrames", invalidIndex], index: invalidIndex,
+      });
+    }
+    throw new Error(invalid.slice(0, 8).map(issue => `plan.${issue.path.join(".")}：${issue.message}`).join("\n"));
+  }
   const objects = new Map(scene.objectList.map(object => [object.threeJsonId, object]));
-  for (const track of draft.plan.tracks ?? []) {
+  // ACT: 轨道与物体/关节的关联错误带 code、fieldPath 和 objectId，调用方不必从文案反推位置。
+  for (const [index, track] of (draft.plan.tracks ?? []).entries()) {
     const object = objects.get(track.objectId);
-    if (!object) throw new Error(`tracks 引用了不存在的物体：${track.objectId}，删除物体时需同时删除其轨道`);
-    if (track.joint && object.objType !== "mannequin") throw new Error(`只有人偶支持关节轨道：${track.objectId} / ${track.joint}`);
+    if (!object) {
+      throw Object.assign(new Error(`tracks 引用了不存在的物体：${track.objectId}，删除物体时需同时删除其轨道`), {
+        code: "missingObject", status: 400, fieldPath: ["tracks", index, "objectId"], objectId: track.objectId,
+      });
+    }
+    if (track.joint && object.objType !== "mannequin") {
+      throw Object.assign(new Error(`只有人偶支持关节轨道：${track.objectId} / ${track.joint}`), {
+        code: "invalidJoint", status: 400, fieldPath: ["tracks", index, "joint"], objectId: track.objectId,
+      });
+    }
   }
   draft.scene = scene;
   if (plan.success) draft.plan = plan.data;
   return { valid: plan.success, issues: issues.map(issue => `plan.${issue.path.join(".")}：${issue.message}`) };
+}
+
+/**
+ * 在独立草稿上原子应用一批操作：任一项非法则整批不生效，成功后返回新草稿与改动路径。
+ * ACT: 只做内存计算，不触碰历史与磁盘；Web 会话和 Agent 工具共用这一份批处理。
+ */
+export function applyDirectorDraftOperations(draft: DirectorDraftDocument, operations: readonly DirectorDraftEditOperation[]) {
+  const next = structuredClone(draft);
+  const changedPaths: string[] = [];
+  operations.forEach(operation => {
+    const selected = selectionPath(next[operation.section], operation.section, operation.objectId, operation.joint);
+    applyOperation(next, operation);
+    changedPaths.push([operation.section, ...selected, ...operation.path].join("."));
+  });
+  const validation = validateDraft(next);
+  return { draft: next, changedPaths, validation };
 }
 
 export function createDirectorDraft(scene: SceneDocument, plan?: DirectorPlan, plans: DirectorPlanItem[] = []) {
@@ -137,13 +181,11 @@ export function createDirectorDraft(scene: SceneDocument, plan?: DirectorPlan, p
       signal?.throwIfAborted();
       checkSize(args);
       const { operations } = editSchema.parse(args);
-      const next = structuredClone(draft);
-      operations.forEach(operation => applyOperation(next, operation));
-      const validation = validateDraft(next);
+      const result = applyDirectorDraftOperations(draft, operations);
       signal?.throwIfAborted();
-      draft = next;
+      draft = result.draft;
       edited = true;
-      return { applied: operations.length, ...validation };
+      return { applied: operations.length, ...result.validation };
     },
   }];
 

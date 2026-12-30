@@ -3,7 +3,7 @@ import { throttle } from "lodash-es";
 import type { AgentEvent } from "@easyvideogen/server/agent/types";
 import type { AgentMessage, AgentMessagePart } from "./types";
 
-export async function* readAgentEvents<T extends { type: string; message?: unknown } = AgentEvent>(response: Response, signal: AbortSignal) {
+export async function* readAgentEvents<T extends { type: string; message?: unknown; code?: unknown; data?: unknown } = AgentEvent>(response: Response, signal: AbortSignal) {
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw Object.assign(new Error(error?.message || `请求失败（${response.status}）`), { terminal: true, code: error?.data?.code ?? error?.code });
@@ -22,7 +22,10 @@ export async function* readAgentEvents<T extends { type: string; message?: unkno
       for (const line of lines) {
         if (!line.trim()) continue;
         const event = JSON.parse(line) as T;
-        if (event.type === "error") throw Object.assign(new Error(typeof event.message === "string" ? event.message : "请求失败"), { terminal: true });
+        if (event.type === "error") throw Object.assign(
+          new Error(typeof event.message === "string" ? event.message : "请求失败"),
+          { terminal: true, ...(typeof event.code === "string" ? { code: event.code } : {}), ...(event.data && typeof event.data === "object" ? { data: event.data } : {}) },
+        );
         // ACT: 写端被其他窗口接管：本连接停止读取并转为只读跟随，任务本身不受影响。
         if (event.type === "evicted") throw Object.assign(new Error("任务已由其他窗口接管"), { code: "AGENT_EVICTED" });
         if (event.type === "done") return;
@@ -60,16 +63,9 @@ export function createReplyStream(reply: AgentMessage) {
 
   function receive(event: Extract<AgentEvent, { type: "text" | "thinking" | "tool" | "question" | "retry" }>) {
     if (event.type === "retry") {
-      if (thinkingPart?.id.startsWith(event.blockPrefix)) thinkingPart = undefined;
-      for (let index = parts.length - 1; index >= 0; index--) {
-        const part = parts[index]!;
-        if (!part.id.startsWith(event.blockPrefix)) continue;
-        if (part.type !== "tool") pendingContent.delete(part);
-        parts.splice(index, 1);
-      }
-      if (!pendingContent.size) flushContent.cancel();
-      reply.content = parts.filter(part => part.type === "text").map(part => pendingContent.get(part) ?? part.content).join("\n\n");
-      reply.error = undefined;
+      // ACT: 下一次尝试拥有独立块身份；失败尝试的输出与错误原样保留，供恢复时核对与继续。
+      flushContent.flush();
+      finishThinking();
       return;
     }
     if (event.type === "question") {

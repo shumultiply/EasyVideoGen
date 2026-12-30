@@ -43,7 +43,7 @@ export const storyboardUpsertSchema = z.strictObject({
 
 export type StoryboardShot = z.infer<typeof storyboardShotSchema>;
 export type StoryboardUpsertRequest = z.infer<typeof storyboardUpsertSchema>;
-export type StoryboardNodeInfo = { id: string; label: string; type: string; shotId?: string };
+export type StoryboardNodeInfo = { id: string; label: string; type: string; shotId?: string; materialCategory?: "scene" | "prop" };
 
 export function storyboardPayload(shot: StoryboardShot, index: number) {
   return {

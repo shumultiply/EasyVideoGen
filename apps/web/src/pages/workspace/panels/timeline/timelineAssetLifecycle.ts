@@ -1,4 +1,4 @@
-import type { Timeline, TimelineAssetKind, TimelineAssetRef } from "@easyvideogen/node-shared/timeline";
+import type { Timeline, TimelineAssetKind } from "@easyvideogen/node-shared/timeline";
 import type useWorkspaceFiles from "@/lib/workspaceFiles";
 import { ensureTimelineDirectory } from "./timelineProject";
 
@@ -16,7 +16,8 @@ import { ensureTimelineDirectory } from "./timelineProject";
  */
 
 export const assetLifecyclePath = "timeline/assets.json";
-const assetLifecycleVersion = 1;
+// ACT: 版本 2 起 entries 键为 `<时间轴键>\u0000<clipId>`，主稿/备选分支基线互不覆盖；旧版无作用域键读取时兼容认领一次。
+const assetLifecycleVersion = 2;
 
 export type AssetLifecycleStatus = "ok" | "missing" | "stale" | "error";
 
@@ -58,6 +59,8 @@ export interface LifecycleAsset {
 
 export interface LifecycleCheckInput {
   timeline: Timeline;
+  /** 当前时间轴归属键（画布路径）；主稿与备选分支的基线互不覆盖。 */
+  timelineKey: string;
   /** 当前画布/工作区可见资产；用于判断来源节点是否已被删除。 */
   assets: readonly LifecycleAsset[];
   /** 已成功读取的画布文件路径；未读取的画布不做节点级孤儿判定，避免误报。 */
@@ -69,9 +72,25 @@ export interface LifecycleCheckResult {
   snapshot: AssetLifecycleSnapshot;
   /** 基线/清理结果与磁盘快照不同，调用方需要落盘。 */
   changed: boolean;
+  /** 读取时磁盘 revision；保存用它做 CAS，未知（文件不存在）时为空串。 */
+  revision?: string;
+  /** 基线文件损坏/无权限/读取失败：调用方只提示，禁止写回覆盖原文件。 */
+  loadError?: string;
 }
 
-type LifecycleFiles = Pick<ReturnType<typeof useWorkspaceFiles>, "list" | "mkdir" | "hash" | "readText" | "write">;
+/** 基线快照与读取时版本；只有文件确实不存在时才返回空 entries。 */
+export interface AssetLifecycleRead {
+  snapshot: AssetLifecycleSnapshot;
+  revision?: string;
+}
+
+type LifecycleFiles = Pick<ReturnType<typeof useWorkspaceFiles>, "list" | "mkdir" | "hash" | "readTextSnapshot" | "writeTextSnapshot">;
+type LifecycleListEntry = Awaited<ReturnType<LifecycleFiles["list"]>>["entries"][number] & {
+  /** 文件版本信号；工作区列举接口提供 size/mtime 或 revision 时用于失效哈希缓存。 */
+  size?: number;
+  mtimeMs?: number;
+  revision?: string;
+};
 
 const emptySnapshot = (): AssetLifecycleSnapshot => ({ version: assetLifecycleVersion, entries: {} });
 
@@ -88,6 +107,31 @@ function targetKey(value: { assetId: string; path?: string }) {
   return `${value.assetId}\u0000${value.path ? normalizePath(value.path) : ""}`;
 }
 
+// ACT: 只比较内容，不因为多作用域条目的插入顺序变化而触发一次无意义的写盘。
+function stableEntries(entries: Record<string, AssetLifecycleEntry>) {
+  return JSON.stringify(Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right))));
+}
+
+/** 基线条目复合键：同一 clipId 在主稿与各备选分支下分别保存，不再互相覆盖。 */
+export function assetLifecycleEntryKey(timelineKey: string, clipId: string) {
+  return `${normalizePath(timelineKey)}\u0000${clipId}`;
+}
+
+function isMissingFileError(error: unknown) {
+  const value = error as { response?: { status?: number }; status?: number; code?: string } | undefined;
+  return value?.response?.status === 404 || value?.status === 404 || value?.code === "ENOENT";
+}
+
+/** CAS 冲突：读取后另有窗口写入基线，调用方应按磁盘 revision 重读合并。 */
+export function isAssetLifecycleConflict(error: unknown) {
+  const value = error as { response?: { status?: number }; status?: number; code?: string } | undefined;
+  return value?.response?.status === 409 || value?.status === 409 || value?.code === "EEXIST" || value?.code === "ESTALE";
+}
+
+function assetLifecycleCorruptError() {
+  return Object.assign(new Error("时间轴资产基线文件已损坏，已保留原文件未覆盖；请备份后删除该文件以重新建立基线"), { code: "ASSET_LIFECYCLE_CORRUPT" });
+}
+
 function emptyMessage(status: AssetLifecycleStatus) {
   if (status === "missing") return "资产缺失";
   if (status === "stale") return "资产内容已更新";
@@ -97,51 +141,119 @@ function emptyMessage(status: AssetLifecycleStatus) {
 
 /**
  * 读取面板侧基线快照。
- * 文件不存在/损坏都回退空快照：生命周期信息不能阻断时间轴打开。
+ * ACT: 只有文件确实不存在才初始化空快照；损坏、无权限、网络等读取失败必须抛出，
+ * 由调用方保留原文件并提示 loadError，绝不能拿空快照把磁盘内容写回覆盖。
  */
-export async function loadAssetLifecycle(files: LifecycleFiles, signal?: AbortSignal): Promise<AssetLifecycleSnapshot> {
+export async function loadAssetLifecycle(files: LifecycleFiles, signal?: AbortSignal): Promise<AssetLifecycleRead> {
+  let text: string;
+  let revision: string;
   try {
-    const text = await files.readText(assetLifecyclePath, undefined, signal);
-    const parsed = JSON.parse(text) as Partial<AssetLifecycleSnapshot>;
-    if (!parsed || typeof parsed !== "object" || !parsed.entries || typeof parsed.entries !== "object") return emptySnapshot();
-    const entries: Record<string, AssetLifecycleEntry> = {};
-    for (const [clipId, value] of Object.entries(parsed.entries)) {
-      if (!clipId || !value || typeof value !== "object") continue;
-      const item = value as Partial<AssetLifecycleEntry>;
-      if (typeof item.assetId !== "string" || !item.assetId) continue;
-      entries[clipId] = {
-        assetId: item.assetId,
-        ...(typeof item.path === "string" && item.path ? { path: item.path } : {}),
-        ...(typeof item.baselineHash === "string" && item.baselineHash ? { baselineHash: item.baselineHash } : {}),
-        ...(typeof item.keptHash === "string" && item.keptHash ? { keptHash: item.keptHash } : {}),
-        updatedAt: typeof item.updatedAt === "string" && item.updatedAt ? item.updatedAt : new Date().toISOString(),
-      };
-    }
-    return { version: assetLifecycleVersion, entries };
+    const snapshot = await files.readTextSnapshot(assetLifecyclePath, { signal });
+    text = snapshot.text;
+    revision = snapshot.revision;
   } catch (error) {
     if (signal?.aborted) throw error;
-    return emptySnapshot();
+    if (isMissingFileError(error)) return { snapshot: emptySnapshot(), revision: "" };
+    throw error;
   }
+  let parsed: Partial<AssetLifecycleSnapshot>;
+  try { parsed = JSON.parse(text) as Partial<AssetLifecycleSnapshot>; }
+  catch { throw assetLifecycleCorruptError(); }
+  if (!parsed || typeof parsed !== "object" || !parsed.entries || typeof parsed.entries !== "object" || Array.isArray(parsed.entries)) {
+    throw assetLifecycleCorruptError();
+  }
+  const entries: Record<string, AssetLifecycleEntry> = {};
+  for (const [clipId, value] of Object.entries(parsed.entries)) {
+    if (!clipId || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const item = value as Partial<AssetLifecycleEntry>;
+    if (typeof item.assetId !== "string" || !item.assetId) continue;
+    entries[clipId] = {
+      assetId: item.assetId,
+      ...(typeof item.path === "string" && item.path ? { path: item.path } : {}),
+      ...(typeof item.baselineHash === "string" && item.baselineHash ? { baselineHash: item.baselineHash } : {}),
+      ...(typeof item.keptHash === "string" && item.keptHash ? { keptHash: item.keptHash } : {}),
+      updatedAt: typeof item.updatedAt === "string" && item.updatedAt ? item.updatedAt : new Date().toISOString(),
+    };
+  }
+  return { snapshot: { version: assetLifecycleVersion, entries }, revision };
 }
 
-/** 覆盖写入面板侧快照；不进入 Timeline schema，也不写 data/。 */
-export async function saveAssetLifecycle(files: LifecycleFiles, snapshot: AssetLifecycleSnapshot): Promise<void> {
+/** 覆盖写入面板侧快照；用读取时 revision 做 CAS，空 revision 走排他新建（双窗首存只有一个成功）。 */
+export async function saveAssetLifecycle(files: LifecycleFiles, snapshot: AssetLifecycleSnapshot, revision?: string): Promise<void> {
   await ensureTimelineDirectory(files);
-  await files.write(assetLifecyclePath, `${JSON.stringify({ version: assetLifecycleVersion, entries: snapshot.entries }, null, 2)}\n`);
+  const content = `${JSON.stringify({ version: assetLifecycleVersion, entries: snapshot.entries }, null, 2)}\n`;
+  await files.writeTextSnapshot(assetLifecyclePath, content, { revision: revision ?? "", encoding: "utf-8" });
 }
 
-async function fileExists(files: LifecycleFiles, path: string, signal?: AbortSignal): Promise<boolean> {
-  const normalized = normalizePath(path);
-  const slash = normalized.lastIndexOf("/");
-  const directory = slash >= 0 ? normalized.slice(0, slash) : "";
-  const name = normalized.slice(slash + 1);
-  try {
-    const listing = await files.list(directory, signal);
-    return listing.entries.some(entry => entry.type === "file" && (entry.path === normalized || entry.name === name));
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    return false;
+/**
+ * 文件版本信号：优先用列举接口给出的 size+mtime（同路径换内容必变），其次 revision。
+ * 工作区列举没有版本字段时返回空串，只能靠失效调用（外部资产更新事件）或 force 重新实测。
+ */
+function fileVersion(entry: LifecycleListEntry | undefined): string {
+  if (!entry) return "";
+  if (typeof entry.size === "number" && typeof entry.mtimeMs === "number") return `${entry.size}:${entry.mtimeMs}`;
+  if (typeof entry.revision === "string" && entry.revision) return `rev:${entry.revision}`;
+  return "";
+}
+
+interface WorkspaceFilePresence {
+  exists: boolean;
+  version: string;
+}
+
+/**
+ * 工作区文件存在性：按目录列举一次后在该目录内查名，而不是每个文件各列举一次目录。
+ * 目录不可读按缺失处理（与旧的逐文件判定一致），单个目录失败不影响其他目录。
+ */
+async function existingWorkspacePaths(files: LifecycleFiles, paths: readonly string[], signal?: AbortSignal): Promise<Map<string, WorkspaceFilePresence>> {
+  const byDirectory = new Map<string, string[]>();
+  for (const path of paths) {
+    const normalized = normalizePath(path);
+    const slash = normalized.lastIndexOf("/");
+    const directory = slash >= 0 ? normalized.slice(0, slash) : "";
+    const name = normalized.slice(slash + 1);
+    const names = byDirectory.get(directory);
+    if (names) names.push(name);
+    else byDirectory.set(directory, [name]);
   }
+  const existing = new Map<string, WorkspaceFilePresence>();
+  for (const [directory, names] of byDirectory) {
+    let present: Map<string, LifecycleListEntry>;
+    try {
+      const listing = await files.list(directory, signal);
+      present = new Map((listing.entries as LifecycleListEntry[]).filter(entry => entry.type === "file").map(entry => [entry.name, entry]));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      present = new Map();
+    }
+    for (const name of names) {
+      const entry = present.get(name);
+      existing.set(directory ? `${directory}/${name}` : name, entry ? { exists: true, version: fileVersion(entry) } : { exists: false, version: "" });
+    }
+  }
+  return existing;
+}
+
+/**
+ * 普通扫描的文件版本缓存：path → 已记录的哈希与当时的文件版本。
+ * 编辑后触发的常规检查复用缓存，不重复读取大媒体；同路径文件换了内容（size/mtime 或 revision 变了）
+ * 一定重算；显式「检查资产」、采用新版、保留旧引用与交付前用 `force: true` 重新读取实际内容。
+ */
+type AssetScanCache = { hashes: Map<string, { hash: string; version: string }> };
+const scanCaches = new WeakMap<LifecycleFiles, AssetScanCache>();
+
+function scanCache(files: LifecycleFiles): AssetScanCache {
+  let cache = scanCaches.get(files);
+  if (!cache) {
+    cache = { hashes: new Map() };
+    scanCaches.set(files, cache);
+  }
+  return cache;
+}
+
+/** 工作区资产文件可能被重新生成/替换（收到资产更新事件）时调用：丢弃普通扫描的哈希缓存。 */
+export function invalidateAssetScanCache(files: LifecycleFiles) {
+  scanCaches.delete(files);
 }
 
 async function hashPaths(files: LifecycleFiles, paths: string[], signal?: AbortSignal): Promise<Record<string, string>> {
@@ -190,8 +302,18 @@ export async function inspectAssetLifecycle(
   files: LifecycleFiles,
   input: LifecycleCheckInput,
   signal?: AbortSignal,
+  options?: { force?: boolean },
 ): Promise<LifecycleCheckResult> {
-  const previous = await loadAssetLifecycle(files, signal);
+  let loaded: AssetLifecycleRead;
+  try {
+    loaded = await loadAssetLifecycle(files, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // ACT: 损坏/无权限/网络读取失败只暴露 loadError，调用方不得保存（空快照写回会覆盖原文件）。
+    return { states: {}, snapshot: emptySnapshot(), changed: false, loadError: error instanceof Error ? error.message : "读取时间轴资产基线失败" };
+  }
+  const previous = loaded.snapshot;
+  const scopeKey = normalizePath(input.timelineKey);
   const assetsByNode = new Map<string, LifecycleAsset>();
   const latestByShot = new Map<string, LifecycleAsset>();
   for (const asset of input.assets) {
@@ -208,15 +330,42 @@ export async function inspectAssetLifecycle(
   const uniquePaths = [...new Set(clips
     .map(clip => clip.assetRef.path ? normalizePath(clip.assetRef.path) : "")
     .filter(path => isWorkspacePath(path)))];
-  const exists = new Map<string, boolean>();
-  for (const path of uniquePaths) exists.set(path, await fileExists(files, path, signal));
-  const hashes = await hashPaths(files, uniquePaths.filter(path => exists.get(path)), signal);
+  const exists = await existingWorkspacePaths(files, uniquePaths, signal);
+  const cache = scanCache(files);
+  // ACT: 普通扫描复用按路径记录的哈希；文件版本（size+mtime 或 revision）变了必须重算，同路径换内容不能沿用旧哈希。
+  const hashTargets = uniquePaths.filter((path) => {
+    const presence = exists.get(path);
+    if (!presence?.exists) return false;
+    if (options?.force) return true;
+    const cached = cache.hashes.get(path);
+    return !cached || cached.version !== presence.version;
+  });
+  const freshHashes = await hashPaths(files, hashTargets, signal);
+  for (const [path, hash] of Object.entries(freshHashes)) {
+    cache.hashes.set(path, { hash, version: exists.get(path)?.version ?? "" });
+  }
+  const hashes: Record<string, string> = {};
+  for (const path of uniquePaths) {
+    const presence = exists.get(path);
+    if (!presence?.exists) {
+      cache.hashes.delete(path);
+      continue;
+    }
+    const cached = cache.hashes.get(path);
+    // ACT: force 只认本次实际读取的哈希，读取失败时不能退回旧版本，否则过期内容会被当成当前版本；
+    // 普通扫描只在文件版本一致时复用缓存。
+    const hash = options?.force
+      ? freshHashes[path]
+      : cached && cached.version === presence.version ? cached.hash : freshHashes[path];
+    if (hash) hashes[path] = hash;
+  }
 
   const states: Record<string, ClipAssetState> = {};
-  // ACT: 生命周期文件按工作区保存，当前画布只重算本轴片段；保留其他画布/已归档片的基线，避免切换画布时互相清空。
-  const activeClipIds = new Set(clips.map(clip => clip.id));
+  // ACT: 基线按时间轴 + clipId 复合键保存，当前轴只重算自己的片段；其他画布/备选分支的基线原样保留。
+  // 旧版无作用域键（version 1）在读取时允许当前轴一次性认领，保存时统一迁移为复合键并丢弃旧键。
+  const activeKeys = new Set(clips.map(clip => assetLifecycleEntryKey(scopeKey, clip.id)));
   const entries: Record<string, AssetLifecycleEntry> = Object.fromEntries(
-    Object.entries(previous.entries).filter(([clipId]) => !activeClipIds.has(clipId)),
+    Object.entries(previous.entries).filter(([key]) => key.includes("\u0000") && !activeKeys.has(key)),
   );
   const now = new Date().toISOString();
 
@@ -226,9 +375,11 @@ export async function inspectAssetLifecycle(
     const orphan = !!nodeKey && input.canvasPaths.has(ref.canvasPath!) && !assetsByNode.has(nodeKey);
     const normalized = ref.path ? normalizePath(ref.path) : "";
     const workspacePath = normalized && isWorkspacePath(normalized) ? normalized : "";
-    const fileMissing = !!workspacePath && exists.get(workspacePath) === false;
+    const fileMissing = !!workspacePath && exists.get(workspacePath)?.exists === false;
     const shotAsset = ref.shotId ? latestByShot.get(`${ref.shotId}\u0000${ref.kind}`) : undefined;
-    const previousEntry = previous.entries[clip.id];
+    const entryKey = assetLifecycleEntryKey(scopeKey, clip.id);
+    // ACT: 兼容旧版无作用域键：仅当本轴没有复合键记录时认领一次，保存后即迁移为复合键。
+    const previousEntry = previous.entries[entryKey] ?? previous.entries[clip.id];
     const previousKey = previousEntry ? targetKey(previousEntry) : "";
     const entry: AssetLifecycleEntry = previousEntry && previousKey === targetKey(ref)
       ? { ...previousEntry }
@@ -253,13 +404,14 @@ export async function inspectAssetLifecycle(
         states[clip.id] = clipState(entry, hash);
       }
     }
-    entries[clip.id] = entry;
+    entries[entryKey] = entry;
   }
 
   return {
     states,
     snapshot: { version: assetLifecycleVersion, entries },
-    changed: JSON.stringify(previous.entries) !== JSON.stringify(entries),
+    changed: stableEntries(previous.entries) !== stableEntries(entries),
+    revision: loaded.revision,
   };
 }
 
@@ -270,11 +422,14 @@ export async function inspectAssetLifecycle(
  */
 export function resolveStaleReference(
   snapshot: AssetLifecycleSnapshot,
+  timelineKey: string,
   clipId: string,
   currentHash: string,
   mode: "adopt" | "keep",
 ): AssetLifecycleSnapshot {
-  const entry = snapshot.entries[clipId];
+  const entryKey = assetLifecycleEntryKey(timelineKey, clipId);
+  // ACT: 兼容旧版无作用域键，认领后写回复合键。
+  const entry = snapshot.entries[entryKey] ?? snapshot.entries[clipId];
   if (!entry || !currentHash) return snapshot;
   const next: AssetLifecycleEntry = {
     assetId: entry.assetId,
@@ -283,7 +438,7 @@ export function resolveStaleReference(
     ...(mode === "keep" ? { keptHash: currentHash } : {}),
     updatedAt: new Date().toISOString(),
   };
-  return { ...snapshot, entries: { ...snapshot.entries, [clipId]: next } };
+  return { ...snapshot, entries: { ...snapshot.entries, [entryKey]: next } };
 }
 
 /** 播放引擎接口：false 表示资产缺失，应渲染占位并继续播放，不中断整条时间轴。 */

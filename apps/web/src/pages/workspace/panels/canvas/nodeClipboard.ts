@@ -1,11 +1,51 @@
 import type { Edge, GraphEdge, GraphNode, Node } from "@vue-flow/core";
-import { isNodeOutput } from "@easyvideogen/nodes-scaffold/values";
 import { writeClipboardText } from "@/lib/clipboard";
 
 export const nodeClipboardCommand = /^easyvideogen:paste-node:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type ClipboardNode = { type: string; data: Record<string, unknown> };
 type ClipboardEntry = { command: string; directory: string; node?: ClipboardNode; nodes?: Node[]; edges?: Edge[] };
+
+const workspaceReferenceKey = /^(?:url|uri|path|.*(?:Path|Url|Directory|Dir))$/i;
+/** 即使字段名不是路径，整段文本就是媒体/工程文件时也按引用处理，宁可多拦不放过。 */
+const workspaceArtifactPath = /\.(?:mp4|mov|mkv|webm|m4v|avi|wav|mp3|m4a|aac|flac|ogg|opus|png|jpg|jpeg|webp|gif|avif|bmp|svg|srt|vtt|json|edl|otio|fcpxml|mlt)$/i;
+
+function workspaceReferenceValue(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  // ACT: 超长值无法安全判定时按“可能引用”处理，跨项目粘贴必须 fail-closed。
+  if (trimmed.length > 4096) return true;
+  // 远程地址不是工作区文件；file://、绝对路径与盘符同样指向本机文件，必须按引用拦截。
+  if (/^(?:https?|data|blob|about):/i.test(trimmed)) return false;
+  if (/^(?:file:|[a-z]:[\\/]|[/\\]{1,2})/i.test(trimmed)) return true;
+  const normalized = trimmed.replaceAll("\\", "/");
+  return normalized !== "." && normalized !== "..";
+}
+
+function artifactValue(value: string) {
+  const trimmed = value.trim();
+  return !/\s/.test(trimmed) && workspaceArtifactPath.test(trimmed) && workspaceReferenceValue(trimmed);
+}
+
+/**
+ * 跨项目粘贴时不能只看 outputs：版本、来源链、文本路径等内部结构同样可能指向工作区文件。
+ * 只把路径/URL 类字段的相对值当作引用，避免把提示词里的普通斜杠文本误判成素材路径。
+ */
+function containsWorkspaceReference(value: unknown, key = "", depth = 0, seen = new WeakSet<object>()): boolean {
+  // ACT: 超深/超大结构无法逐项验证时按“可能引用”处理，跨项目粘贴必须 fail-closed。
+  if (depth > 32) return true;
+  if (typeof value === "string") return (workspaceReferenceKey.test(key) && workspaceReferenceValue(value)) || artifactValue(value);
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (value.length > 2000) return true;
+    return value.some(item => containsWorkspaceReference(item, key, depth + 1, seen));
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 2000) return true;
+  return entries.some(([entryKey, entryValue]) => containsWorkspaceReference(entryValue, entryKey, depth + 1, seen));
+}
 
 async function openClipboardDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
@@ -89,8 +129,7 @@ export async function readClipboardNodes(command: string, directory: string) {
     }
     path.forEach(id => checked.add(id));
   }
-  const hasWorkspaceFile = nodes.some(node => Object.values(node.data.outputs ?? {}).some(output => isNodeOutput(output)
-    && typeof output.value === "object" && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(output.value.url)));
+  const hasWorkspaceFile = nodes.some(node => containsWorkspaceReference(node.data));
   if (hasWorkspaceFile && entry.directory !== directory) {
     throw new Error(entry.directory ? "此节点引用工作区文件，不能跨项目粘贴" : "节点剪贴数据缺少工作目录，请重新复制");
   }

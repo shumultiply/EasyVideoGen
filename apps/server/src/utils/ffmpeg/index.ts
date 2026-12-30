@@ -66,6 +66,34 @@ export async function getFilters(): Promise<Set<string> | undefined> {
   }
 }
 
+// ACT: 编码器表与滤镜表按同一路径缓存；只用于导出前提前给出“缺编码器”的明确结论，探测失败按可用处理。
+let encodersPath = "";
+let encoders: Set<string> | undefined;
+export async function getEncoders(): Promise<Set<string> | undefined> {
+  const { tools } = await getStatus();
+  if (!tools.ffmpeg.path || tools.ffmpeg.error) return undefined;
+  if (tools.ffmpeg.path === encodersPath) return encoders;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const child = Bun.spawn([tools.ffmpeg.path, "-encoders"], { stdout: "pipe", stderr: "ignore" });
+    timer = setTimeout(() => child.kill(), 10000);
+    const output = await new Response(child.stdout).text();
+    if (await child.exited !== 0) return undefined;
+    const names = new Set<string>();
+    for (const match of output.matchAll(/^ [VAS][A-Z.]{5} (\S+)/gm)) {
+      // 表头图例（`V..... = Video`）也会命中，"=" 不是编码器名。
+      if (match[1] !== "=") names.add(match[1]!);
+    }
+    encodersPath = tools.ffmpeg.path;
+    encoders = names;
+    return names;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function executeWorkspaceFfmpeg(
   cwd: string,
   request: BrowserFfmpegRequest,

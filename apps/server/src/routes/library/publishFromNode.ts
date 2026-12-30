@@ -10,7 +10,7 @@ export default Router().post("/", validateFields({
   directory: z.string().min(1).max(4096).optional(),
   payload: z.record(z.string(), z.unknown()),
 }), async (req, res) => {
-  // ACT: 发布是复制语义；来源工程只用于把角色三视图复制进全局库，发布后画布与全局库互不影响。
+  // ACT: 发布是复制语义；来源工程只用于把角色图复制进全局库，发布后画布与全局库互不影响。
   const sourceDirectory = req.body.directory
     ? await u.workspace.resolveWorkspace(req, req.body.directory)
     : undefined;

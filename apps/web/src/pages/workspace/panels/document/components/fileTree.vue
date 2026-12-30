@@ -26,7 +26,7 @@
       <el-button text size="small" :disabled="busy" @click="runChecked('cut')">剪切</el-button>
       <el-button text size="small" :disabled="busy" @click="runChecked('delete')">删除</el-button>
     </div>
-    <el-alert v-if="loadError" class="loadError" :title="loadError" type="error" :closable="false" showIcon />
+    <el-alert v-if="loadError" class="loadError" :title="loadError" type="warning" :closable="false" showIcon />
     <div ref="treeContent" v-loading="searching" class="treeContent" :class="{ dropTarget: dropTargetKey === 'root' }" role="tree" aria-label="工作区文件树" :aria-multiselectable="multiple" :aria-busy="searching || loadingKeys.size > 0" :aria-activedescendant="activeRowId" tabindex="0" @contextmenu.prevent="openBackgroundMenu" @keydown="onTreeKeydown" @pointerdown="locatingKey = undefined" @wheel.passive="locatingKey = undefined" @touchstart.passive="locatingKey = undefined"
       @dragover.stop="dragOver($event, rootItem)" @dragleave="dragLeave" @drop.stop="dropFiles($event, rootItem)">
       <div v-if="directory && !treeRows.length && !loadingKeys.size && !searching" class="emptyTree">{{ searchTerm.trim() ? '没有匹配的文件或节点' : '暂无文件' }}</div>
@@ -419,7 +419,7 @@ async function executeFileAction(action: FileAction, item: FileTreeItem, target?
 function showActionError(error: unknown) {
   if (error === "cancel" || error === "close") return;
   const message = axios.isAxiosError<{ message?: string }>(error) ? error.response?.data?.message : undefined;
-  ElMessage.error(message || (error instanceof Error ? error.message : "文件操作失败"));
+  ElMessage.warning(message || (error instanceof Error ? error.message : "文件操作失败"));
 }
 
 async function handleCommand(command: string, item = menuItem.value, source = clipboard.value) {
@@ -519,7 +519,7 @@ async function handleCommand(command: string, item = menuItem.value, source = cl
   } catch (error) {
     if (total > 1 && error !== "cancel" && error !== "close") {
       const message = axios.isAxiosError<{ message?: string }>(error) ? error.response?.data?.message : error instanceof Error ? error.message : translate("文件操作失败");
-      ElMessage.error(`已完成 ${completed} / ${total} 项，剩余未执行：${message}`);
+      ElMessage.warning(`已完成 ${completed} / ${total} 项，剩余未执行：${message}`);
     } else showActionError(error);
   } finally { busy.value = false; if (changed && currentDirectory === directory.value) refreshTree(); }
 }
@@ -659,7 +659,7 @@ async function createEntry(folder: boolean, item = currentItem()) {
     }
   } catch (error) {
     const message = axios.isAxiosError<{ message?: string }>(error) ? error.response?.data?.message : undefined;
-    ElMessage.error(message || (error instanceof Error ? error.message : "创建文件失败"));
+    ElMessage.warning(message || (error instanceof Error ? error.message : "创建文件失败"));
   } finally {
     creating.value = false;
   }
@@ -974,7 +974,7 @@ function loadChildren(item: FileTreeItem): Promise<void> {
 
 .fileActionMenu {
   min-width: 170px;
-  .deleteAction { color: var(--el-color-danger); }
+  .deleteAction { color: var(--el-color-warning); }
 }
 @keyframes treeLoading { to { transform: rotate(360deg); } }
 </style>

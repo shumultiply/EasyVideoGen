@@ -197,7 +197,7 @@ async function createFrameAnalysis() {
       await setCenter(x + width / 2, y + 160, { zoom: 1, duration: 200 });
     }
   } catch (error) {
-    showNodeError(error, "创建逐帧拉片节点失败");
+    showNodeError(error, "创建逐帧拉片节点失败", { nodeId: node.id });
   } finally {
     creatingAnalysis.value = false;
   }
@@ -341,7 +341,7 @@ function run() {
 async function process() {
   const operation = action.value;
   const requiredTypes = operation === "extractAudio" ? ["remote-audioNode"] : operation === "trim" ? ["remote-videoNode"] : ["remote-videoNode", "remote-audioNode"];
-  if (requiredTypes.some(type => !nodeTypes?.value?.[type])) return void ElMessage.error("请先启用所需的视频或音频节点插件");
+  if (requiredTypes.some(type => !nodeTypes?.value?.[type])) return void ElMessage.warning("请先启用所需的视频或音频节点插件");
   const source = props.file!.url;
   const clipStart = start.value;
   const clipEnd = end.value;
@@ -403,11 +403,11 @@ async function process() {
     visible.value = false;
     ElMessage.success(`${actionLabels[operation]}完成，已生成 ${nodes.length} 个节点`);
   } catch (error) {
-    if (!current.signal.aborted) showNodeError(error, `${actionLabels[operation]}失败`);
+    if (!current.signal.aborted) showNodeError(error, `${actionLabels[operation]}失败`, { nodeId: node.id });
   } finally {
     if (!committed && workspace) {
       const results = await Promise.allSettled(createdDirectories.map(path => workspace!.remove(path, true)));
-      if (results.some(result => result.status === "rejected" && result.reason?.response?.data?.data?.code !== "ENOENT")) ElMessage.error("部分临时媒体文件清理失败，未能全部删除。");
+      if (results.some(result => result.status === "rejected" && result.reason?.response?.data?.data?.code !== "ENOENT")) ElMessage.warning("部分临时媒体文件清理失败，未能全部删除。");
     }
     if (current.signal.aborted) visible.value = false;
     processing.value = cancelling.value = false;

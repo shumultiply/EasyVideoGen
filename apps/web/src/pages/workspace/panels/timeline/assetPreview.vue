@@ -137,7 +137,7 @@ onBeforeUnmount(reset);
   text-align: center;
 
   &.error {
-    color: var(--el-color-danger);
+    color: var(--el-color-warning);
   }
 }
 </style>

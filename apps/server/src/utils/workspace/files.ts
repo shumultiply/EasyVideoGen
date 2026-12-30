@@ -1,8 +1,9 @@
 import { constants, copyFile, cp, lstat, mkdir, open, readdir, rename, rm, rmdir, unlink, realpath, writeAtomic } from "@easyvideogen/file";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Request } from "express";
 import { resolveWorkspace } from "@/utils/workspace";
 import { t, translateError, translateMessage } from "@/lib/i18n";
+import { canvasMarkerHeaderPattern, hasCanvasMarker } from "./canvasBrand";
 
 export async function writeWorkspaceFile(path: string, content: string | Uint8Array, exclusive = false) {
   await writeAtomic(path, content, { exclusive });
@@ -73,9 +74,9 @@ async function hasCanvasFile(path: string, excludedPath?: string): Promise<boole
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     const header = buffer.toString("utf8", 0, bytesRead);
     if (!/^\s*\{/.test(header)) return false;
-    // ACT: 与前端一致，只快速识别根对象首字段；其他顺序完整解析，避免嵌套标记误判。
-    if (/^\s*\{\s*"easyvideogenCanvas"\s*:\s*true\s*[,}]/.test(header)) return true;
-    return JSON.parse((bytesRead < buffer.length ? header : await file.readFile("utf8")).trimStart())?.easyvideogenCanvas === true;
+    // ACT: 与前端一致，兼容旧品牌标记；其他顺序完整解析，避免嵌套标记误判。
+    if (canvasMarkerHeaderPattern().test(header)) return true;
+    return hasCanvasMarker(JSON.parse((bytesRead < buffer.length ? header : await file.readFile("utf8")).trimStart()));
   } catch (error) {
     if (error instanceof SyntaxError) return false;
     throw error;
@@ -106,9 +107,9 @@ export function isWithin(root: string, path: string) {
   return offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset);
 }
 
-export async function resolveWorkspaceFile(req: Request, directory: string, path: string, media = false) {
+export async function resolveWorkspaceFile(req: Request, directory: string, path: string, media = false, allowMissing = false) {
   const root = await resolveWorkspace(req, directory, media);
-  return resolveWorkspacePath(root, path);
+  return resolveWorkspacePath(root, path, allowMissing);
 }
 
 export async function resolveWorkspacePath(root: string, path: string, allowMissingParents = false) {
@@ -120,6 +121,9 @@ export async function resolveWorkspacePath(root: string, path: string, allowMiss
   const info = await lstat(target).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; });
   if (info?.isSymbolicLink()) throw Object.assign(new Error("不能通过符号链接操作文件"), { status: 403 });
   let parent = dirname(target);
+  // ACT: 目标与父目录都不存在时是明确的“文件不存在”，不能用无 status 的 ENOENT 交给全局错误处理打栈。
+  // code 保留 ENOENT：调用方（时间轴快照/备选方案等）按缺失文件降级而不是当成损坏/错误。
+  if (!info && !allowMissingParents) throw Object.assign(new Error("文件不存在"), { status: 404, code: "ENOENT" });
   if (!info && allowMissingParents) {
     while (!(await lstat(parent).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; }))) parent = dirname(parent);
   }
@@ -141,4 +145,41 @@ export function lockWorkspaceFiles(paths: string[]) {
 
 export function protectWorkspaceRoot(directory: string, path: string) {
   if (directory === path) throw Object.assign(new Error("不能修改工作区根目录"), { status: 400 });
+}
+
+/** 工作区内部记录目录：制作/审查、会话、授权、桥账本、分支清单都由各自领域入口维护。 */
+export const internalWorkspaceDirectory = ".agent";
+
+/** ACT: 内部记录判定导出给写入口使用；只有桥接备选画布文档可以在身份复核通过后写入。 */
+export function isInternalRecordPath(directory: string, path: string) {
+  const offset = relative(directory, path);
+  return offset.split(sep).some(part => part && part.toLowerCase() === internalWorkspaceDirectory);
+}
+
+function internalRecordError() {
+  return Object.assign(new Error("工作区内部记录（.agent）只能由对应功能维护，不能通过文件接口修改"), { status: 403, code: "WORKSPACE_INTERNAL_RECORD" });
+}
+
+/**
+ * ACT: 备选方案画布文档是唯一允许桥接写入的内部记录路径；其他 .agent 路径仍走公开接口拒绝。
+ * 规范化分隔符并截掉 ./ 前缀后才比较，避免 a\\b 或 ./.agent 之类的写法绕过。
+ */
+export function isAlternativeCanvasDocumentPath(relativePath: string) {
+  const normalized = relativePath.replaceAll("\\", "/").replace(/^\.?\//, "").replace(/\/+/g, "/").replace(/\/$/, "");
+  return normalized.startsWith(`${internalWorkspaceDirectory}/alternatives/`)
+    && normalized.endsWith("/canvas.json")
+    && !normalized.split("/").includes("..");
+}
+
+/** 公开文件 API 边界守卫：拒绝把内部记录当成普通文档读写（领域入口直连写入，不经过这里）。 */
+export function assertPublicWorkspacePath(directory: string, path: string) {
+  if (isInternalRecordPath(directory, path)) throw internalRecordError();
+}
+
+/** 目录操作会连带内部记录：目标目录是 .agent 的祖先或子树包含 .agent 时一并拒绝。 */
+export function assertPublicWorkspaceTree(directory: string, path: string) {
+  assertPublicWorkspacePath(directory, path);
+  if (isWithin(path, join(directory, internalWorkspaceDirectory))) {
+    throw Object.assign(new Error("不能对包含工作区内部记录（.agent）的目录执行删除、改名或复制"), { status: 403, code: "WORKSPACE_INTERNAL_RECORD" });
+  }
 }

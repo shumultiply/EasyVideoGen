@@ -10,14 +10,14 @@
       popperClass="agentModelPopover"
       :popperStyle="{ padding: '20px', maxWidth: 'calc(100vw - 24px)' }">
       <template #reference>
-        <el-button class="modelButton" text :disabled="disabled" :aria-label="buttonLabel" :title="triggerLabel ? buttonLabel : undefined">
+        <el-button class="modelButton" text :disabled="disabled" :aria-label="buttonLabel" :title="buttonLabel">
           <template v-if="triggerLabel">
             <span class="triggerLabel">{{ triggerLabel }}</span>
           </template>
           <template v-else>
             <modelIcon v-if="selectedModelChoice" :model="selectedModelChoice.modelId" :size="14" />
             <span class="modelName">{{ selectedModelChoice?.label ?? "选择模型" }}</span>
-            <template v-if="reasoningLevels.length">
+            <template v-if="reasoningLevels.length && reasoningEffort">
               ·
               <span class="reasoningLabel">{{ reasoningLabel }}</span>
             </template>
@@ -27,7 +27,7 @@
       </template>
       <el-form class="modelOptions" labelPosition="top">
         <el-form-item label="模型">
-          <el-select v-model="selectedModel" filterable :disabled="disabled" :teleported="false" placeholder="选择模型" aria-label="选择模型" noDataText="请先在设置中添加模型" @change="reasoningEffort = ''">
+          <el-select v-model="selectedModel" filterable :disabled="disabled" :teleported="false" placeholder="选择模型" aria-label="选择模型" noDataText="请先在设置中添加模型" @change="onTextModelChange">
             <template #prefix><modelIcon v-if="selectedModelChoice" :model="selectedModelChoice.modelId" :size="18" /></template>
             <el-option-group v-for="provider in modelGroups" :key="provider.id" :label="provider.label">
               <el-option v-for="model in provider.models" :key="model.id" :label="model.label" :value="JSON.stringify([provider.id, model.id])">
@@ -57,22 +57,30 @@
             </el-select>
           </el-form-item>
         </template>
+        <el-button v-if="openSettings" class="modelSettingsEntry" text size="small" @click="openModelSettings">{{ translate("模型设置") }}</el-button>
       </el-form>
     </el-popover>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, useId, watch } from "vue";
+import { computed, inject, ref, useId, watch } from "vue";
+import { translate } from "@easyvideogen/i18n/vue";
 import { IconChevronDown, IconChevronUp } from "@tabler/icons-vue";
 import { modelIcon } from "@easyvideogen/model-icons";
 import type { ThinkingLevel } from "@easyvideogen/server/modelReasoning";
 import { customProviders, modelChoices, settings } from "@/stores/settings";
+import { buildMediaModelPreference, mediaModelPreferenceValues, parseModelPreference, preferenceFromModelValue, resolveInitialTextModel } from "@/lib/modelPreference";
 
 const selectedModel = defineModel<string>({ default: "" });
 const reasoningEffort = defineModel<string>("reasoningEffort", { default: "" });
 const props = withDefaults(defineProps<{ active?: boolean; disabled?: boolean; media?: boolean; triggerLabel?: string }>(), { active: true, disabled: false, media: false, triggerLabel: "" });
 const visible = ref(false);
+const openSettings = inject<(() => void) | undefined>("openSettings", undefined);
+function openModelSettings() {
+  visible.value = false;
+  openSettings?.();
+}
 const reasoningId = useId();
 const reasoningLabels: Record<ThinkingLevel, string> = { off: "关闭", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
 const modelGroups = computed(() => customProviders.value);
@@ -81,13 +89,25 @@ const reasoningLevels = computed(() => selectedModelChoice.value?.reasoningLevel
 const reasoningOptions = computed(() => [{ label: "默认", value: "" }, ...reasoningLevels.value.map(value => ({ label: reasoningLabels[value], value }))]);
 const reasoningColumns = computed(() => Math.min(4, reasoningOptions.value.length > 4 ? Math.ceil(reasoningOptions.value.length / 2) : reasoningOptions.value.length));
 const reasoningLabel = computed(() => reasoningOptions.value.find(item => item.value === reasoningEffort.value)?.label ?? "默认");
-// ACT: 外部传入 triggerLabel 时只显示固定文案，当前模型与思考强度留在 title/aria-label 中。
-const buttonLabel = computed(() => props.triggerLabel
-  ? [props.triggerLabel, selectedModelChoice.value?.label ?? "未选择模型", reasoningLevels.value.length ? `思考强度：${reasoningLabel.value}` : ""].filter(Boolean).join(" · ")
-  : "模型与思考强度设置");
-watch(modelChoices, items => {
-  if (!selectedModel.value) selectedModel.value = items[0]?.value ?? "";
+// ACT: 无论是否显示固定文案，完整模型名与思考强度都保留在 title/aria-label，省略显示不丢失可核对信息。
+const buttonLabel = computed(() => [
+  props.triggerLabel,
+  selectedModelChoice.value?.label ?? "未选择模型",
+  reasoningLevels.value.length ? `思考强度：${reasoningLabel.value}` : "",
+].filter(Boolean).join(" · "));
+watch([modelChoices, () => settings.value.textModelPreference], ([items, saved]) => {
+  if (selectedModel.value) return;
+  // 新会话/首页默认沿用上次选择，但只在模型仍存在时生效；已有会话的模型优先。
+  selectedModel.value = resolveInitialTextModel(items, "", saved);
 }, { immediate: true });
+function onTextModelChange(value: string) {
+  reasoningEffort.value = "";
+  const preference = preferenceFromModelValue(value);
+  if (!preference) return;
+  const saved = parseModelPreference(settings.value.textModelPreference);
+  if (saved?.providerId === preference.providerId && saved.modelId === preference.modelId) return;
+  settings.value.textModelPreference = preference;
+}
 watch([() => selectedModelChoice.value?.reasoningLevels, reasoningEffort], ([levels, effort]) => {
   if (levels && effort && !levels.includes(effort as ThinkingLevel)) reasoningEffort.value = "";
 }, { immediate: true, flush: "post" });
@@ -103,21 +123,11 @@ const mediaModels = ref<MediaModelItem[]>([]);
 const mediaGroups = computed(() => mediaTypes.map(group => ({ ...group, models: mediaModels.value.filter(model => model.type === group.type) })));
 const mediaPreference = ref<Record<MediaType, string>>({ image: "", video: "" });
 const syncMediaPreference = () => {
-  const saved = (settings.value.mediaModelPreference ?? {}) as Partial<Record<MediaType, { providerId: string; modelId: string }>>;
-  for (const { type } of mediaTypes) {
-    const selected = saved[type];
-    mediaPreference.value[type] = selected ? `${selected.providerId}/${selected.modelId}` : "";
-  }
+  mediaPreference.value = mediaModelPreferenceValues(settings.value.mediaModelPreference);
 };
 syncMediaPreference();
 watch(mediaPreference, value => {
-  const next: Partial<Record<MediaType, { providerId: string; modelId: string }>> = {};
-  for (const { type } of mediaTypes) {
-    const selected = value[type];
-    if (!selected) continue;
-    const slash = selected.indexOf("/");
-    next[type] = { providerId: selected.slice(0, slash), modelId: selected.slice(slash + 1) };
-  }
+  const next = buildMediaModelPreference(value);
   // ACT: 全部未指定时删除键，保持 settings.json 干净；settings 的 deep watch 会自动保存。
   if (Object.keys(next).length) settings.value.mediaModelPreference = next;
   else delete settings.value.mediaModelPreference;
@@ -175,9 +185,18 @@ watch(visible, open => {
       text-align: left;
     }
   }
+
 }
 
 .agentModelPopover {
+  .modelSettingsEntry {
+    align-self: flex-start;
+    margin: 16px 0 0;
+    padding: 0 4px;
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+  }
+
   .modelOptions {
     .el-form-item {
       margin-bottom: 20px;

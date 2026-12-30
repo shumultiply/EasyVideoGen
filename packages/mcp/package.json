@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@easyvideogen/file": "workspace:*",
+    "@easyvideogen/node-shared": "workspace:*",
     "@modelcontextprotocol/client": "^2.0.0",
     "@modelcontextprotocol/core": "^2.0.0",
     "@modelcontextprotocol/node": "^2.0.0",

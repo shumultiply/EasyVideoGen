@@ -29,7 +29,7 @@ import editorHost from "./editorHost.vue";
 import { createDocumentSession, documentError, type DocumentSession, type EditorParams, type EditorView, type TabAction } from "./documentSession";
 import { theme } from "./theme";
 import { locale, t } from "@easyvideogen/i18n/vue";
-import { extensionCandidates, extensionRevision, listExtensions, resolveExtension } from "./extensions";
+import { extensionCandidates, extensionRevision, listExtensions, resolveExtension, selectExtension } from "./extensions";
 import "dockview-vue/dist/styles/dockview.css";
 
 defineOptions({ components: { fileTree, editorHost } });
@@ -151,16 +151,10 @@ async function restoreLayout() {
 }
 
 async function chooseExtension(resource: ExtResource, force: boolean) {
-  const options = await extensionCandidates(resource);
-  if (!options.length) throw new Error(`尚未启用支持此文件的扩展，请到插件市场安装或启用：${resource.label}`);
-  const key = resource.kind === "canvasNode" ? "canvasNode" : resource.path.split(".").at(-1)!.toLowerCase();
-  const associations = settings.value.documentExtensions as Record<string, string> | undefined;
-  const defaultId = options.find(option => option.id === associations?.[key])?.id;
-  if (!force && (defaultId || options.length === 1)) return resolveExtension(resource, defaultId ?? options[0]!.id);
-  const choice = await openWithRef.value?.choose(resource.label, options, defaultId);
-  if (!choice) return;
-  if (choice.makeDefault) settings.value.documentExtensions = { ...associations, [key]: choice.id };
-  return resolveExtension(resource, choice.id);
+  return selectExtension(resource, {
+    force,
+    pick: async (target, options, defaultId) => await openWithRef.value?.choose(target.label, options, defaultId),
+  });
 }
 
 function selectionOf(resource: ExtResource): TreeSelection {
@@ -223,7 +217,7 @@ async function onEditorReady({ api }: DockviewReadyEvent) {
   finally { if (!lifetime.signal.aborted) ready.value = true; }
 }
 
-function reportError(error: unknown) { ElMessage.error(documentError(error)); }
+function reportError(error: unknown) { ElMessage.warning(documentError(error)); }
 
 function relativePath(path: string) {
   const parts = path.replaceAll("\\", "/").split("/").filter(part => part && part !== ".");

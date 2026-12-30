@@ -2,6 +2,7 @@ import axios from "axios";
 import * as vue from "vue";
 import * as elementPlus from "element-plus";
 import * as i18n from "@easyvideogen/i18n/vue";
+import useWorkspaceFiles from "@/lib/workspaceFiles";
 import { saveSettings, settings } from "@/stores/settings";
 import { defineExt, type ExtDefinition, type ExtResource } from "@easyvideogen/ext-scaffold/runtime";
 
@@ -109,20 +110,55 @@ function loadExtension(extension: InstalledExtension) {
   return request;
 }
 
-export async function extensionCandidates(resource: ExtResource) {
-  await listExtensions();
-  return matchingExtensions(resource);
+// ACT: 兜底只认明确的文本后缀集合；md 仍交给 ext-md，图片/音视频等按原扩展匹配，未知后缀与二进制不猜文本。
+const textFallbackExtensions = new Set([
+  "html", "htm", "xhtml",
+  "css", "scss", "less",
+  "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "json5",
+  "otio", "fcpxml", "edl", "mlt", "srt", "vtt", "ass", "ssa",
+  "sh", "bash", "zsh", "ps1", "bat", "cmd", "py", "rb", "rs", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "php", "lua", "sql",
+]);
+const plainTextExtensionId = "ext-txt";
+// ACT: 无扩展名文本确认复用正文读取的同一份快照校验（UTF-8/带 BOM 的 UTF-16 且不含 NUL），上限与读取接口一致。
+const plainTextConfirmMaxBytes = 20 * 1024 * 1024;
+
+/** 取工作区相对路径文件名的扩展名；无扩展名（含 .gitignore 这类仅以点开头的文件名）返回空串。 */
+export function resourceExtension(path: string) {
+  const name = path.replaceAll("\\", "/").split("/").at(-1) ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-function matchingExtensions(resource: ExtResource) {
-  const suffix = resource.path.split(".").at(-1)?.toLowerCase();
-  return definitions.value.filter(extension => extension.enabled && !extension.loadError && extension.resourceKind === resource.kind
-    && (resource.kind === "canvasNode" || extension.extensions.includes(suffix ?? "")));
+export async function extensionCandidates(resource: ExtResource) {
+  await listExtensions();
+  const matched = matchingExtensions(resource);
+  if (matched.length || resource.kind !== "file" || resourceExtension(resource.path)) return matched;
+  // 无扩展名文件只有确认是文本时才回退到纯文本扩展，未确认的二进制仍保持“无扩展”。
+  return matchingExtensions(resource, await isConfirmedPlainText(resource));
+}
+
+function matchingExtensions(resource: ExtResource, confirmedPlainText = false) {
+  const suffix = resource.kind === "canvasNode" ? "" : resourceExtension(resource.path);
+  const matched = definitions.value.filter(extension => extension.enabled && !extension.loadError && extension.resourceKind === resource.kind
+    && (resource.kind === "canvasNode" || extension.extensions.includes(suffix)));
+  if (matched.length || resource.kind !== "file") return matched;
+  if (!textFallbackExtensions.has(suffix) && (suffix || !confirmedPlainText)) return [];
+  return definitions.value.filter(extension => extension.enabled && !extension.loadError && extension.resourceKind === "file"
+    && extension.id === plainTextExtensionId && extension.text === true);
+}
+
+async function isConfirmedPlainText(resource: ExtResource) {
+  try {
+    await useWorkspaceFiles(resource.directory).readTextSnapshot(resource.path, { maxBytes: plainTextConfirmMaxBytes });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function extensionIcon(resource: ExtResource) {
   const candidates = matchingExtensions(resource);
-  const key = resource.kind === "canvasNode" ? "canvasNode" : resource.path.split(".").at(-1)!.toLowerCase();
+  const key = resource.kind === "canvasNode" ? "canvasNode" : resourceExtension(resource.path);
   return (candidates.find(extension => extension.id === extensionAssociations.value[key]) ?? (candidates.length === 1 ? candidates[0] : undefined))?.icon;
 }
 
@@ -170,7 +206,34 @@ import.meta.hot?.dispose(() => {
 });
 
 export async function resolveExtension(resource: ExtResource, id: string): Promise<ExtDefinition> {
-  const extension = (await extensionCandidates(resource)).find(extension => extension.id === id);
-  if (!extension) throw new Error(`尚未启用支持此文件的扩展，请到插件市场安装或启用：${resource.label}`);
+  const candidates = await extensionCandidates(resource);
+  // ACT: 设置里残留旧扩展 ID 时回退到当前可用候选，避免直接报「未启用扩展」。
+  const extension = candidates.find(item => item.id === id) ?? (candidates.length === 1 ? candidates[0] : undefined);
+  if (!extension) {
+    if (!candidates.length) throw new Error(`尚未启用支持此文件的扩展，请到插件市场安装或启用：${resource.label}`);
+    throw new Error(`支持此文件的扩展有多个，请选择一个打开：${resource.label}`);
+  }
   return defineExt({ ...extension, load: async () => (await loadExtension(extension)).load() });
+}
+
+export type ExtensionPick = (resource: ExtResource, options: InstalledExtension[], defaultId?: string) => Promise<{ id: string; makeDefault: boolean } | undefined>;
+
+/** 选择文档扩展：关联仍有效时保留用户手选；关联已失效时单候选直接打开并纠正，多候选只弹一次选择。 */
+export async function selectExtension(resource: ExtResource, input: { force: boolean; pick: ExtensionPick }): Promise<ExtDefinition | undefined> {
+  const options = await extensionCandidates(resource);
+  if (!options.length) throw new Error(`尚未启用支持此文件的扩展，请到插件市场安装或启用：${resource.label}`);
+  const key = resource.kind === "canvasNode" ? "canvasNode" : resourceExtension(resource.path);
+  const associations = settings.value.documentExtensions as Record<string, string> | undefined;
+  const associatedId = typeof associations?.[key] === "string" ? associations[key] : undefined;
+  const defaultId = options.find(option => option.id === associatedId)?.id;
+  // ACT: 关联指向已失效/旧扩展时，单候选直接用并写回新关联；多候选再弹出选择。
+  if (!input.force && !defaultId && associatedId && options.length === 1) {
+    settings.value.documentExtensions = { ...associations, [key]: options[0]!.id };
+    return resolveExtension(resource, options[0]!.id);
+  }
+  if (!input.force && (defaultId || options.length === 1)) return resolveExtension(resource, defaultId ?? options[0]!.id);
+  const choice = await input.pick(resource, options, defaultId);
+  if (!choice) return;
+  if (choice.makeDefault) settings.value.documentExtensions = { ...associations, [key]: choice.id };
+  return resolveExtension(resource, choice.id);
 }

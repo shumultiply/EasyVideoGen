@@ -21,7 +21,7 @@ When the target model is **Seedance 2.5**, final delivery may use only the field
 
 The final 2.5 `Timeline` must use `【0:00-0:XX】` time blocks + continuous natural language as specified in A9.2.1. If shot changes are necessary, they may only be embedded in the natural language of the corresponding time block. Do not establish a separate shot numbering system as the primary structure.
 
-If internal drafts or upstream inputs use another structure, they must be treated only as **source material**, not as the final template: first parse them according to A0–A8/A11, then reorganize them into the A9.2 whitelist fields before delivery. As long as the final body contains a top-level structure outside the whitelist, it is considered a format failure, **must not be delivered, and must be directly rewritten into A9.2 in the current turn**.
+If internal drafts or upstream inputs use another structure, they must be treated only as **source material**, not as the final template: first parse them according to A1–A8/A11, then reorganize them into the A9.2 whitelist fields before delivery. As long as the final body contains a top-level structure outside the whitelist, it is considered a format failure, **must not be delivered, and must be directly rewritten into A9.2 in the current turn**.
 
 ```text
 ═══════════════════════════════════════════

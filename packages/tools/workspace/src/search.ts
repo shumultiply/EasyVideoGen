@@ -13,7 +13,7 @@ const findSchema = z.object({
   limit: z.number().int().min(1).max(2000).default(1000),
 }).strict();
 const grepSchema = z.object({
-  pattern: z.string().min(1).max(1024).describe("RE2 正则表达式；literal=true 时按普通文本匹配"),
+  pattern: z.string().min(1).max(1024).describe("正则表达式；literal=true 时按普通文本匹配"),
   path: pathSchema,
   glob: globSchema.optional(),
   ignoreCase: z.boolean().default(false),

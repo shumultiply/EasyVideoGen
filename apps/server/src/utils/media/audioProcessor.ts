@@ -79,3 +79,142 @@ export async function convertAudio(input: Uint8Array, options: AudioConvertOptio
   for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.length; }
   return { data, mimeType: mimeTypes.mp3 };
 }
+
+// ── 总线级音频处理导出：增益/静音进入同一导出计划，保留原始采样与手动旁路 ──
+
+export type AudioBusTrackInput = {
+  id: string;
+  /** 原始 WAV 字节；函数只读不写，处理过程不改动它。 */
+  wav: Uint8Array;
+  /** 增益（dB）；负值为衰减。 */
+  gainDb?: number;
+  /** 静音：输出采样全零。 */
+  muted?: boolean;
+  /** 手动旁路：忽略增益/静音，原采样直通。 */
+  bypass?: boolean;
+};
+
+export type AudioBusTrackMeasurement = {
+  id: string;
+  channels: number;
+  sampleRate: number;
+  sampleCount: number;
+  durationSeconds: number;
+  rmsBefore: number;
+  rmsAfter: number;
+  gainDb: number;
+  muted: boolean;
+  bypassed: boolean;
+  contentMeasurable: boolean;
+};
+
+export type AudioBusExportPlan = {
+  tracks: AudioBusTrackMeasurement[];
+  /** 混音成片（WAV 字节）。 */
+  mix: Uint8Array;
+  mimeType: "audio/wav";
+  sampleRate: number;
+  channels: number;
+  durationSeconds: number;
+  bypassedIds: string[];
+  /** 原始输入字节是否保持未改动。 */
+  originalBytesPreserved: boolean;
+};
+
+function rmsOf(channels: readonly Int16Array[]): number {
+  let sum = 0;
+  let count = 0;
+  for (const channel of channels) {
+    for (const sample of channel) {
+      sum += sample * sample;
+      count += 1;
+    }
+  }
+  return count ? Math.sqrt(sum / count) : 0;
+}
+
+function decodeWav(bytes: Uint8Array, label: string) {
+  let wave: WaveFile;
+  try { wave = new WaveFile(Uint8Array.from(bytes)); }
+  catch { invalid(`音频轨「${label}」不是有效的 WAV 数据`); }
+  const fmt = wave.fmt as { numChannels: number; sampleRate: number };
+  if (!Number.isInteger(fmt.numChannels) || fmt.numChannels < 1 || fmt.numChannels > 2) invalid(`音频轨「${label}」仅支持单声道或双声道`);
+  if (!Number.isInteger(fmt.sampleRate) || fmt.sampleRate <= 0) invalid(`音频轨「${label}」采样率无效`);
+  const raw = wave.getSamples(false, Int16Array) as unknown as Int16Array | Int16Array[];
+  const channels = fmt.numChannels === 1 ? [raw as Int16Array] : raw as Int16Array[];
+  if (!channels[0]?.length) invalid(`音频轨「${label}」没有采样`);
+  return { channels, numChannels: fmt.numChannels, sampleRate: fmt.sampleRate, sampleCount: channels[0]!.length };
+}
+
+/**
+ * 把各轨的增益与静音送入同一份导出计划：逐轨计算处理采样与 RMS 测量，同时输出混音；
+ * 手动旁路的轨保持原采样直通；原始输入字节不被修改。静音轨输出 RMS 为 0（无可测内容）。
+ */
+export function renderAudioBus(input: { tracks: readonly AudioBusTrackInput[]; channels?: 1 | 2 }): AudioBusExportPlan {
+  if (!input.tracks.length) invalid("导出计划至少需要一条音频轨");
+  const snapshots = input.tracks.map(track => new Uint8Array(track.wav));
+  const decoded = input.tracks.map(track => ({ track, ...decodeWav(track.wav, track.id) }));
+  const sampleRate = decoded[0]!.sampleRate;
+  const channels = input.channels ?? (decoded[0]!.numChannels === 2 ? 2 : 1);
+  for (const item of decoded) {
+    if (item.sampleRate !== sampleRate) invalid(`音频轨「${item.track.id}」采样率不一致，无法进入同一导出计划`);
+    if (item.numChannels !== channels) invalid(`音频轨「${item.track.id}」声道数与导出计划不一致`);
+  }
+  const frameCount = Math.max(...decoded.map(item => item.sampleCount));
+  const mix = Array.from({ length: channels }, () => new Int16Array(frameCount));
+  const measurements: AudioBusTrackMeasurement[] = [];
+  const bypassedIds: string[] = [];
+
+  for (const item of decoded) {
+    const { track } = item;
+    const bypassed = track.bypass === true;
+    const muted = track.muted === true;
+    const gainDb = Number.isFinite(track.gainDb) ? track.gainDb! : 0;
+    const rmsBefore = rmsOf(item.channels);
+    const gain = bypassed ? 1 : muted ? 0 : 10 ** (gainDb / 20);
+    const processed = item.channels.map(channel => {
+      const output = new Int16Array(channel.length);
+      for (let index = 0; index < channel.length; index += 1) {
+        const value = Math.round(channel[index]! * gain);
+        output[index] = Math.max(-32768, Math.min(32767, value));
+      }
+      return output;
+    });
+    const rmsAfter = bypassed ? rmsBefore : rmsOf(processed);
+    if (bypassed) bypassedIds.push(track.id);
+    for (let channelIndex = 0; channelIndex < channels; channelIndex += 1) {
+      const source = processed[channelIndex]!;
+      const target = mix[channelIndex]!;
+      for (let index = 0; index < source.length; index += 1) {
+        target[index] = Math.max(-32768, Math.min(32767, target[index]! + source[index]!));
+      }
+    }
+    measurements.push({
+      id: track.id,
+      channels: item.numChannels,
+      sampleRate: item.sampleRate,
+      sampleCount: item.sampleCount,
+      durationSeconds: item.sampleCount / item.sampleRate,
+      rmsBefore,
+      rmsAfter,
+      gainDb,
+      muted: muted && !bypassed,
+      bypassed,
+      contentMeasurable: rmsAfter > 0,
+    });
+  }
+
+  const output = new WaveFile();
+  output.fromScratch(channels, sampleRate, "16", channels === 1 ? mix[0]! : mix);
+  const originalBytesPreserved = input.tracks.every((track, index) => track.wav.length === snapshots[index]!.length && track.wav.every((byte, byteIndex) => byte === snapshots[index]![byteIndex]));
+  return {
+    tracks: measurements,
+    mix: output.toBuffer() as unknown as Uint8Array,
+    mimeType: "audio/wav",
+    sampleRate,
+    channels,
+    durationSeconds: frameCount / sampleRate,
+    bypassedIds,
+    originalBytesPreserved,
+  };
+}

@@ -40,7 +40,7 @@ import type { AgentContext, AgentStats } from "@easyvideogen/server/agent/types"
 const props = defineProps<{ usage?: AgentContext; stats?: AgentStats; contextWindow: number; disabled: boolean }>();
 const visible = defineModel<boolean>("visible", { default: false });
 const contextPercent = computed(() => (props.usage?.tokens ?? 0) / props.contextWindow * 100);
-const contextColor = computed(() => contextPercent.value >= 90 ? "var(--el-color-danger)" : contextPercent.value >= 75 ? "var(--el-color-warning)" : "var(--el-color-primary)");
+const contextColor = computed(() => contextPercent.value >= 90 ? "var(--el-color-warning)" : contextPercent.value >= 75 ? "var(--el-color-warning)" : "var(--el-color-primary)");
 const inputTokens = computed(() => props.stats ? props.stats.tokens.input + props.stats.tokens.cacheRead + props.stats.tokens.cacheWrite : 0);
 </script>
 

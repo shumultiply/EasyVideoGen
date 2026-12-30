@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "EasyVideoGen 标签采集",
+  "version": "0.1.0",
+  "description": "用户点击后采集当前标签页内容，经本机消息通道交给本地工作台。",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "采集当前标签页"
+  }
+}

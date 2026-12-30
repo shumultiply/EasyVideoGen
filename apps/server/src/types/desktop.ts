@@ -35,7 +35,8 @@ export type updateSnapshot = {
 
 export interface DesktopRuntime {
   openUrl(url: string): void;
-  showNotification(options: { title: string; body?: string; silent?: boolean }): void;
+  /** 系统通知：notificationId 是本机签发的一次性激活 ID，点击后由宿主解析工程/会话，不出现在正文。 */
+  showNotification(options: { title: string; body?: string; silent?: boolean; notificationId?: string }): void;
   showItemInFolder(path: string): void;
   readClipboardText(): string | null;
   readClipboardImage(): Uint8Array | null;
@@ -54,5 +55,7 @@ export interface DesktopRuntime {
     confirmStartup?(failed?: boolean): void | Promise<void>;
     downloadUpdate?(): Promise<void>;
     applyUpdate?(): Promise<void>;
+    /** 应用内更新能力态；缺失表示按原能力（函数存在）判断。Windows 无更新签名公钥时必须显式返回 unsupported。 */
+    updateCapability?(): { supported: boolean; reason?: string };
   };
 }

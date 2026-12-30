@@ -39,7 +39,7 @@
     </div>
 
     <p class="description">测试地址：<span dir="ltr">https://www.baidu.com/robots.txt</span></p>
-    <el-alert v-if="requestError" :title="requestError" type="error" :closable="false" showIcon />
+    <el-alert v-if="requestError" :title="requestError" type="warning" :closable="false" showIcon />
     <el-alert v-else-if="testLatency !== null" :title="`连接成功，耗时 ${testLatency} ms`" type="success" :closable="false" showIcon />
   </el-form>
 </template>
@@ -125,7 +125,7 @@ async function saveNetwork() {
     ElMessage.success("网络设置已保存");
   } catch (cause) {
     requestError.value = errorMessage(cause);
-    if (controller.signal.aborted) ElMessage.error(requestError.value);
+    if (controller.signal.aborted) ElMessage.warning(requestError.value);
   } finally {
     saving.value = false;
   }

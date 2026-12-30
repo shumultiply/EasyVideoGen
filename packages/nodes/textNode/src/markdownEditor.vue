@@ -122,7 +122,7 @@ async function copyText() {
     }
     .toolbarSpacer { flex: 1; }
   }
-  .editorError { flex-shrink: 0; margin: 0 0 6px; color: var(--el-color-danger); }
+  .editorError { flex-shrink: 0; margin: 0 0 6px; color: var(--el-color-warning); }
   .sourceEditor { flex: 1; min-height: 0; width: 100%; box-sizing: border-box; resize: none; padding: 12px; border: 1px solid var(--el-border-color); color: var(--el-text-color-primary); background: var(--el-bg-color); font: 14px/1.8 Consolas, monospace; }
   .richHost { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--el-border-color); overscroll-behavior: contain;
     :deep(.ProseMirror) { min-height: 180px; padding: 12px 16px; outline: none; white-space: pre-wrap; word-break: break-word; }

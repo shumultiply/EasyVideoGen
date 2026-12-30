@@ -5,6 +5,7 @@ import type { CanvasContext } from "@easyvideogen/tools-scaffold/runtime";
 import { createAgentModel, restoreThinkingLevel } from "@/agent/runtime/model";
 import { createAgentTools } from "@/agent/tools";
 import { createTeamRunner } from "@/agent/teams";
+import { acquireDelegationExecutionSlot, admitDelegationTask, runAdmittedDelegationTask, type DelegationAdmission } from "@/agent/runtime/delegationBudget";
 import { readTeam } from "@/utils/teams";
 import { callControl, getConnection } from "@/utils/mcp/control";
 import { authenticateA2a, getA2aSettings, getA2aSignal, getA2aUrl, resolveA2aWorkspace } from "./settings";
@@ -25,7 +26,17 @@ export function createA2aRouter() {
       const card = createTeamAgentCard(team.manifest, `${getA2aUrl(req)}/${name}`);
       if (!endpoint || endpoint.signal !== configurationSignal) {
         // ACT: 任务由 SDK 保存在单进程内存；仅等待补充的协调者额外保留 Pi 上下文，重启后需重新发起任务。
-        const pending = new Map<string, { runner: Awaited<ReturnType<typeof createTeamRunner>>; userId: string }>();
+        // ACT: 入口 admission 一并持久化到 pending，首次执行必须经过 runAdmittedDelegationTask；
+        // 后续“等待补充”的继续轮次复用同一 admission，但不再重放首次结果（否则会一直返回 inputRequired）。
+        type PendingA2aTask = {
+          runner: Awaited<ReturnType<typeof createTeamRunner>>;
+          userId: string;
+          rootSessionFile: string;
+          admission: DelegationAdmission;
+          /** 首次执行还没经过 runAdmittedDelegationTask（进入后置 false，继续轮次直接执行）。 */
+          entryPending: boolean;
+        };
+        const pending = new Map<string, PendingA2aTask>();
         const execute = async (request: TeamA2aRequest) => {
           try {
             const signal = AbortSignal.any([request.signal, configurationSignal]);
@@ -49,13 +60,45 @@ export function createA2aRouter() {
                 call: (call, callSignal) => callControl(connection.id, call.name, call.args, callSignal ?? signal, cwd),
               } : undefined;
               const tools = await createAgentTools(cwd, canvas);
-              current = { userId: request.userId, runner: await createTeamRunner({
-                name, cwd, tools, canvas, modelRuntime: runtime,
-                model: runtime.getModel(settings.providerId, settings.modelId), thinkingLevel: effectiveThinkingLevel,
-              }) };
+              // ACT: 入站 A2A 也是宿主启动的一次真实新执行：按团队根共享活动槽、按本次请求准入；
+              // 本轮请求内部的成员委派沿用同一份额度，不重复计入站出站。
+              const rootSessionFile = `a2a:${name}`;
+              const requestRoot = `${rootSessionFile}:${request.taskId}`;
+              const admission = admitDelegationTask({
+                rootSessionFile: requestRoot, rootRunId: requestRoot, parentDepth: 0, taskId: request.taskId,
+                // ACT: 入站 A2A 没有会话文件，额度仍按已解析的工作区持久化。
+                cwd,
+              });
+              current = {
+                userId: request.userId, rootSessionFile, admission, entryPending: true,
+                runner: await createTeamRunner({
+                  name, cwd, tools, canvas, modelRuntime: runtime,
+                  model: runtime.getModel(settings.providerId, settings.modelId), thinkingLevel: effectiveThinkingLevel,
+                  rootSessionFile: requestRoot, rootRunId: requestRoot, depth: 0, admission,
+                }),
+              };
               pending.set(request.taskId, current);
             }
-            const { result } = await current.runner.run(task, signal, text => request.emit({ type: "status", text }), true);
+            // ACT: 入站团队入口与主会话共用根内并发上限，不能靠新入口绕过活动槽。
+            const slot = await acquireDelegationExecutionSlot(current.rootSessionFile, signal);
+            let output: Awaited<ReturnType<typeof current.runner.run>>;
+            try {
+              const invoke = () => current!.runner.run(task, signal, text => request.emit({ type: "status", text }), true);
+              if (current.entryPending) {
+                // ACT: 入口首次执行按稳定 taskId 走同一准入执行屏障：legacyUnknown 直接拒绝、
+                // dispatched 无法证明时拒绝重派、同进程/跨重启重复派发复用原结果；返回值解包 { value, reused }。
+                const outcome = await runAdmittedDelegationTask(current.admission.rootSessionFile, current.admission, invoke);
+                current.entryPending = false;
+                output = outcome.value;
+              } else {
+                // 继续轮次（inputRequired 后同一 taskId 的下一段执行）不是重复执行同一意图，直接执行；
+                // 首次执行已由 runAdmittedDelegationTask 落过派发/成功证据。
+                output = await invoke();
+              }
+            } finally {
+              slot.release();
+            }
+            const { result } = output;
             signal.throwIfAborted();
             if (result.status === "inputRequired") return { status: "inputRequired" as const, text: result.result };
             pending.delete(request.taskId);

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ToolPlugin } from "@easyvideogen/tools-scaffold/runtime";
+import { formatToolArgumentIssues, type ToolPlugin } from "@easyvideogen/tools-scaffold/runtime";
 
 // ACT: 顶层选项统一为对象。字符串/对象 anyOf 只会让模型在 DeepSeek 上反复传错字段；
 // 旧字符串调用方由运行时 QuestionRequest 兼容，不进入工具 JSON Schema。
@@ -35,9 +35,9 @@ const questionSchema = z.object({
     .refine(fields => new Set(fields.map(field => field.field)).size === fields.length, "字段名不能重复").optional()
     .describe("多个问题，每项一个问题；提供非空 fields 时不能同时提供顶层 options"),
   level: z.enum(["notice", "choice", "confirm", "blocking"]).optional()
-    .describe("分级：notice 只告知不等待回答；choice 必须带 2–8 个选项并用 defaultValue 预选推荐项；confirm 使用卡片自带的确认/取消，不传 options；blocking 必须由人回答（缺省）"),
+    .describe("分级：notice 只告知不等待回答；choice 必须带 2–8 个选项和合法 defaultValue（取 options 中某个 value）用于预选推荐项与无人值守自动代答，缺省会被拒绝；confirm 使用卡片自带的确认/取消，不传 options；blocking 必须由人回答（缺省）"),
   requestId: z.string().trim().max(200).optional().describe("会话内唯一的请求标识；仅显式提供时用于重复提交去重"),
-  defaultValue: z.string().trim().min(1).max(300).optional().describe("仅 choice 使用，必须出现在 options 里；只用于推荐与预选，超时或界面不可用不构成用户授权"),
+  defaultValue: z.string().trim().min(1).max(300).optional().describe("choice 级必填：必须出现在 options 里，用于推荐预选与无人值守自动代答；缺省或不在选项里会被拒绝并须修正重试；只用于推荐与预选，超时或界面不可用不构成用户授权"),
   freeText: z.boolean().optional().describe("开放式文本提问必须显式传 true（blocking 且没有 options/fields 时必填）；可枚举问题不要用开放式"),
   timeoutMs: z.number().int().positive().max(30 * 60 * 1000).optional().describe("回答等待上限，缺省取设置，最大 30 分钟"),
   timeoutBehavior: z.enum(["continue", "default", "reject", "skip"]).optional()
@@ -52,6 +52,8 @@ const questionSchema = z.object({
   .refine(request => (request.level ?? "blocking") !== "blocking" || !!request.options?.length || !!request.fields?.length || request.freeText === true,
     "开放式 blocking 提问必须显式设置 freeText: true；可枚举问题请改用 choice 并提供 options")
   .refine(request => request.defaultValue === undefined || request.level === "choice", "defaultValue 只用于 choice 的推荐与预选")
+  .refine(request => request.level !== "choice" || request.defaultValue !== undefined,
+    "choice 级必须提供 defaultValue（取 options 中某个 value）；缺少默认项时无人值守无法可靠代答，请补充 defaultValue 后重试")
   .refine(request => request.level !== "choice" || request.defaultValue === undefined
     || request.options?.some(option => option.value === request.defaultValue), "choice 的默认值必须出现在选项里");
 
@@ -65,9 +67,14 @@ const plugin: ToolPlugin = {
     return [{
       name: "askUser",
       label: "提问器",
-      description: "需要用户补充信息或作出选择时调用。可枚举的问题使用 level: \"choice\"，在顶层 options 传 2–8 个 {value,label,description} 对象，并用 defaultValue 预选推荐项；label 写清专业参数、通俗名称和可见「推荐」，description 写适用场景、画面影响和取舍。多个问题使用 fields。level 为 notice 时只广播告知、不等待回答；confirm 只使用卡片自带的确认/取消，不传 options，且必须给出 impact。开放式文本提问必须显式传 freeText: true。结果包含 answer，多问题还包含 values；用户跳过、取消、超时或界面不可用时返回 skipped: true / answered: false，不能当作授权。",
-      promptSnippet: "一次询问一个或多个问题；用户可以回答或跳过，跳过不代表阶段确认通过。",
+      description: "需要用户补充信息或作出选择时调用。可枚举的问题使用 level: \"choice\"，在顶层 options 传 2–8 个 {value,label,description} 对象，且必须用 defaultValue 预选一个合法推荐项（取 options 中某个 value；缺省或不在选项里会被拒绝并须修正重试）；label 写清专业参数、通俗名称和可见「推荐」，description 写适用场景、画面影响和取舍。多个问题使用 fields。level 为 notice 时只广播告知、不等待回答；confirm 只使用卡片自带的确认/取消，不传 options，且必须给出 impact。开放式文本提问必须显式传 freeText: true。结果包含 answer，多问题还包含 values；用户跳过、取消、超时或界面不可用时返回 skipped: true / answered: false，不能当作授权。无人值守开启时：choice 的推荐项由服务端自动采用；用户未指定的创作或技术选择直接按推荐方案继续，不要用 confirm/blocking 等待人工确认；未获服务端自动授权的问题会返回 delegatedToAgent: true，这是运行时把决定交还主 Agent，不是用户确认也不是失败，请自行按最新有效要求决定并继续，不要停在等待用户回复。",
+      promptSnippet: "一次询问一个或多个问题；跳过不代表阶段确认通过；无人值守下 delegatedToAgent 表示由主 Agent 自主决定并继续。",
       parameters: z.toJSONSchema(questionSchema, { io: "input", target: "draft-07" }),
+      prepareArguments(args: unknown) {
+        const parsed = questionSchema.safeParse(args);
+        if (!parsed.success) throw new Error(formatToolArgumentIssues(parsed.error.issues, z.toJSONSchema(questionSchema, { io: "input", target: "draft-07" })));
+        return args as never;
+      },
       executionMode: "sequential",
       async execute(id, params, signal) {
         const result = await question.ask(id, questionSchema.parse(params), signal);

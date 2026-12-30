@@ -6,19 +6,22 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CanvasContext } from "@easyvideogen/tools-scaffold/runtime";
 import type { McpTool } from "@easyvideogen/mcp";
 import { createAgentTools } from "@/agent/tools";
+import { timelinePureEditNames } from "@easyvideogen/node-shared/timeline";
 import { run as runAgent } from "@/agent";
 import conf from "@/utils/conf";
-import { callControl, getConnection, listConnections } from "@/utils/mcp/control";
+import { callControl, getConnection, getMcpRequestScope, listConnections } from "@/utils/mcp/control";
 import { appOperations, runAppOperation } from "@/utils/mcp/operations";
+import { mcpScopeDenial, visibleAppOperations } from "@/utils/mcp/scopePolicy";
+import { timelineMcpTools } from "@/utils/mcp/timeline";
 import { listTools } from "@/utils/plugins/tools";
-import { isWithin, lockWorkspaceFiles, protectWorkspaceRoot, renameWorkspaceFile, removeWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
+import { assertPublicWorkspacePath, assertPublicWorkspaceTree, internalWorkspaceDirectory, isWithin, lockWorkspaceFiles, protectWorkspaceRoot, renameWorkspaceFile, removeWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
 import { getRuntimePlatform } from "@/lib/platform";
 import { thinkingLevels } from "@/lib/modelReasoning";
 
 const targetSchema = z.strictObject({ connectionId: z.uuid().optional(), directory: z.string().min(1).max(4096).optional(), canvasId: z.string().min(1).max(256).optional() });
 const requestSchema = z.strictObject({ target: targetSchema.optional(), args: z.record(z.string(), z.unknown()) });
 let authorizationController = new AbortController();
-for (const key of ["settings.mcp.enabled", "settings.mcp.token"] as const) conf.onDidChange(key, () => {
+for (const key of ["settings.mcp.enabled", "settings.mcp.token", "settings.mcp.managementToken"] as const) conf.onDidChange(key, () => {
   authorizationController.abort();
   authorizationController = new AbortController();
 });
@@ -162,6 +165,7 @@ async function assertNotCanvasFile(path: string, content: string | Uint8Array) {
 
 export async function getMcpTools(): Promise<McpTool[]> {
   const authorizationSignal = authorizationController.signal;
+  const scope = getMcpRequestScope();
   let pluginError: string | undefined;
   const tools: McpTool[] = [{
     name: "getAppState", description: "列出连接的 EasyVideoGen 页面及其 connectionId、工作目录、画布、项目列表和节点能力。多个页面时必须用 target.connectionId 明确操作对象；无页面连接时只有显式 target.directory 的服务端工具可用。",
@@ -183,12 +187,30 @@ export async function getMcpTools(): Promise<McpTool[]> {
     }));
   }
   const canvasStub: CanvasContext = { id: "mcp", tools: [], async call() { throw new Error("尚未绑定画布"); } };
+  // ACT: MCP 时间轴能力走 utils/mcp/timeline.ts 的 timeline* 工具；工作目录可显式给 target.directory/args.directory，否则用已打开项目。
+  for (const tool of timelineMcpTools) {
+    if (tools.some(item => item.name === tool.name)) throw new Error(t`MCP 工具名称重复：${tool.name}`);
+    tools.push(wrapTool(tool.name, tool.description, z.toJSONSchema(tool.parameters), async (input, target, signal) => {
+      signal.throwIfAborted();
+      const requested = (input as { directory?: unknown }).directory;
+      if (requested !== undefined && typeof requested !== "string") throw new Error("directory 必须是工作目录的绝对路径");
+      // ACT: 建议状态只读进程内账本，不依赖已打开项目或工作区目录；其余时间轴工具仍然需要目录。
+      const needsDirectory = tool.name !== "timelineSuggestionStatus";
+      let directory = typeof requested === "string" ? await resolveDirectory(requested) : "";
+      if (!directory && needsDirectory) directory = (await resolveTarget(target)).directory!;
+      return tool.execute(directory, input);
+    }));
+  }
   // ACT: 插件损坏时仍保留应用管理工具，允许读取错误并修复插件。
   const definitions = await createAgentTools(dirname(conf.path), canvasStub, undefined, false).catch(error => {
     pluginError = error instanceof Error ? error.message : String(error);
     return [];
   });
+  // ACT: Agent 内置时间轴工具依赖活动 Web 面板上下文，MCP 不重复暴露；时间轴改用上面的 timeline* 工具读写已保存文档，
+  // 避免同名能力出现两套授权、校验与落盘路径。
+  const agentTimelineToolNames = new Set<string>(["getTimeline", "showTimeline", "getClip", "renderTimelineFrame", "exportTimelineOtio", "importTimelineOtio", "importTimelineFcpxml", "importTimelineEdl", "importTimelineMlt", "listCommands", "describeCommand", "runTimelineCommand", "previewTimelineEdits", "suggestTimelineEdits", "applyTimelineSuggestion", "applyTimelineEdits", "undoTimeline", "redoTimeline", "exportTimeline", ...timelinePureEditNames]);
   for (const definition of definitions) {
+    if (agentTimelineToolNames.has(definition.name)) continue;
     if (tools.some(tool => tool.name === definition.name)) throw new Error(t`MCP 工具名称重复：${definition.name}`);
     tools.push(wrapTool(definition.name, [definition.description, ...(definition.promptGuidelines ?? [])].join("\n"), definition.parameters, async (args, target, signal) => {
       const { connection, directory } = await resolveTarget(target);
@@ -219,19 +241,31 @@ export async function getMcpTools(): Promise<McpTool[]> {
     const { directory } = await resolveTarget(target);
     const source = await resolveWorkspacePath(directory!, args.path);
     signal.throwIfAborted();
-    if (args.action === "list") return (await readdir(source.path, { withFileTypes: true })).filter(item => item.isFile() || item.isDirectory()).map(item => ({ name: item.name, type: item.isDirectory() ? "directory" : "file" }));
+    // ACT: 只读分支（list/readBinary）同样不能读 .agent 内部记录；此前只有下面的写分支有守卫。
+    if (["list", "readBinary"].includes(args.action)) assertPublicWorkspacePath(directory!, source.path);
+    if (args.action === "list") {
+      // ACT: 根目录列表与公开 HTTP 列表同口径过滤内部记录目录名；进入 .agent 子树仍由上面的守卫拒绝。
+      const atWorkspaceRoot = relative(directory!, source.path) === "";
+      return (await readdir(source.path, { withFileTypes: true }))
+        .filter(item => item.isFile() || item.isDirectory())
+        .filter(item => !(atWorkspaceRoot && item.name.toLowerCase() === internalWorkspaceDirectory))
+        .map(item => ({ name: item.name, type: item.isDirectory() ? "directory" : "file" }));
+    }
     if (args.action === "readBinary") {
       const info = await stat(source.path);
       if (!info.isFile() || info.size > 20 * 1024 * 1024) throw new Error("文件必须是不超过20MB的普通文件");
       return { path: args.path, base64: (await readFile(source.path, { signal })).toString("base64") };
     }
     protectWorkspaceRoot(directory!, source.path);
+    // ACT: 公开的 workspaceFiles 工具不能改 .agent 内部记录（制作/会话/授权/桥账本只走领域入口）。
+    assertPublicWorkspaceTree(directory!, source.path);
     await assertFileNotOpen(directory!, args.path);
     const destination = args.action === "rename" && args.target ? await resolveWorkspacePath(directory!, args.target) : undefined;
     if (args.action === "rename" && !destination) throw new Error("重命名需要提供 args.target");
     if (destination) {
       protectWorkspaceRoot(directory!, destination.path);
       destination.path = resolve(dirname(destination.path), basename(resolve(directory!, args.target!)));
+      assertPublicWorkspacePath(directory!, destination.path);
     }
     const release = lockWorkspaceFiles([source.path, ...(destination ? [destination.path] : [])]);
     try {
@@ -247,17 +281,19 @@ export async function getMcpTools(): Promise<McpTool[]> {
     } finally { release(); }
     return { success: true };
   }));
-  tools.push(wrapTool("listAppOperations", "按需查询插件、媒体供应商、素材库和 Agent 历史管理操作及其参数。先查询 schema，再调用 appOperation。", z.toJSONSchema(z.strictObject({ name: z.string().optional() })), async args => {
-    return appOperations.filter(item => !args.name || item.name === args.name).map(({ name, description, parameters, path }) => {
-      const schema = z.toJSONSchema(parameters);
-      if (path.startsWith("/api/agent/")) {
-        delete schema.properties?.directory;
-        schema.required = schema.required?.filter(key => key !== "directory");
-      }
-      return { name, description, parameters: schema };
-    });
+  tools.push(wrapTool("listAppOperations", "按需查询插件、媒体供应商、素材库和 Agent 历史管理操作及其参数。先查询 schema，再调用 appOperation；只读令牌只列出查询类操作。", z.toJSONSchema(z.strictObject({ name: z.string().optional() })), async args => {
+    return visibleAppOperations(scope, appOperations)
+      .filter(item => !args.name || item.name === args.name)
+      .map(({ name, description, parameters, path }) => {
+        const schema = z.toJSONSchema(parameters);
+        if (path.startsWith("/api/agent/")) {
+          delete schema.properties?.directory;
+          schema.required = schema.required?.filter(key => key !== "directory");
+        }
+        return { name, description, parameters: schema };
+      });
   }));
-  tools.push(wrapTool("appOperation", "执行 listAppOperations 公布的应用管理操作，parameters 必须符合对应 schema。文件与节点操作使用专门工具；安装来源、覆盖和卸载须符合用户请求。", z.toJSONSchema(z.strictObject({ name: z.string(), parameters: z.record(z.string(), z.json()) })), async (args, target, signal) => {
+  tools.push(wrapTool("appOperation", "执行 listAppOperations 公布的应用管理操作，parameters 必须符合对应 schema。文件与节点操作使用专门工具；安装来源、覆盖和卸载须符合用户请求；只读令牌只能执行查询类操作。", z.toJSONSchema(z.strictObject({ name: z.string(), parameters: z.record(z.string(), z.json()) })), async (args, target, signal) => {
     const operation = appOperations.find(item => item.name === args.name);
     if (!operation) throw new Error("应用操作不存在，请查询 listAppOperations");
     const parameters = { ...args.parameters as Record<string, unknown> };
@@ -295,12 +331,19 @@ export async function getMcpTools(): Promise<McpTool[]> {
     });
     return { sessionFile, text: [...blocks.values()].join("\n") };
   }));
-  return tools.map(tool => ({
-    ...tool,
-    execute(input, signal) {
-      const requestSignal = AbortSignal.any([signal, authorizationSignal]);
-      requestSignal.throwIfAborted();
-      return tool.execute(input, requestSignal);
-    },
-  }));
+  // ACT: MCP 只读/管理 scope 分离：只读令牌只暴露能力全部为 read 的工具，应用管理操作按 operation
+  // 的读写性质过滤，写文件、生成、导出、外发与内置 Agent 都需要管理令牌。
+  // 列表过滤之外，每个工具执行前都用同一策略复核，避免绕过 tools/list 直接调用。
+  return tools
+    .filter(tool => !mcpScopeDenial(scope, tool.name, undefined, appOperations))
+    .map(tool => ({
+      ...tool,
+      execute(input, signal) {
+        const requestSignal = AbortSignal.any([signal, authorizationSignal]);
+        requestSignal.throwIfAborted();
+        const denial = mcpScopeDenial(scope, tool.name, input, appOperations);
+        if (denial) throw new Error(denial);
+        return tool.execute(input, requestSignal);
+      },
+    }));
 }

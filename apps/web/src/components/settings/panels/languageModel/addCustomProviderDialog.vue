@@ -58,7 +58,7 @@
                 @click="expandedModels.has(item.key) ? expandedModels.delete(item.key) : expandedModels.add(item.key)" />
               <el-button
                 text
-                type="danger"
+                type="warning"
                 :icon="IconTrash"
                 aria-label="删除模型"
                 @click="models = models.filter((model) => model.key !== item.key)" />
@@ -131,7 +131,7 @@
           </div>
         </div>
         <el-button class="manualAdd" :icon="IconPlus" @click="addManualModel">手动添加模型</el-button>
-        <el-alert v-if="formError" :title="formError" type="error" :closable="false" showIcon />
+        <el-alert v-if="formError" :title="formError" type="warning" :closable="false" showIcon />
       </el-form>
       <section class="providerTips" aria-label="AI 生成供应商">
         <h4>还没有供应商配置？</h4>
@@ -370,7 +370,7 @@ async function copyPrompt() {
     await writeClipboardText(textProviderPrompt);
     ElMessage.success("提示词已复制，发给其他 AI 后按说明生成供应商配置");
   } catch {
-    ElMessage.error("复制失败，请展开「查看完整提示词」后手动复制");
+    ElMessage.warning("复制失败，请展开「查看完整提示词」后手动复制");
   }
 }
 

@@ -28,8 +28,8 @@ export default Router().post("/", validateFields({
   const current = estimate.estimateId === req.body.estimateId
     || await u.mediaBudget.isMediaBudgetEstimateCurrent(cwd, req.body.estimateId, req.body.lines);
   if (!current) throw Object.assign(new Error("预算策略或本批参数已变化，请重新估算"), { status: 409, code: "MEDIA_BUDGET_ESTIMATE_STALE" });
-  if (req.body.action === "proceed" && estimate.overProjectCount && estimate.policy.onCountExceed === "block") {
-    throw Object.assign(new Error("项目生成条数超过上限，当前策略禁止放行"), { status: 403 });
+  if (req.body.action === "proceed" && u.mediaBudget.isMediaBudgetPolicyBlocked(estimate)) {
+    throw Object.assign(new Error(estimate.overProjectCount ? "项目生成条数超过上限，当前策略禁止放行" : "镜头生成条数超过上限，当前策略禁止放行"), { status: 403 });
   }
   const lineShotIds = new Set(estimate.lines.map(line => line.shotId));
   const approvedShotIds = [...new Set(req.body.approvedShotIds)] as (string | null)[];

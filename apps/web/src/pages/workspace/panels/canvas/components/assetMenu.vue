@@ -74,7 +74,7 @@ function closeMenu() {
 
 function showError(error: unknown) {
   if (error === "cancel" || error === "close") return;
-  ElMessage.error(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
+  ElMessage.warning(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
 }
 
 async function relocate(entry: AssetEntry, target: string) {
@@ -178,7 +178,7 @@ defineExpose({ openMenu });
 }
 
 :global(.assetActionMenu .deleteAction:not(.is-disabled)) {
-  color: var(--el-color-danger);
+  color: var(--el-color-warning);
 }
 
 .moveDestinations {

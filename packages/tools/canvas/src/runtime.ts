@@ -75,7 +75,18 @@ export const canvasSchemas = {
   selectNodes: z.strictObject({ nodeIds: z.array(nodeId) }),
   arrangeCanvas: z.strictObject({}),
   fitCanvas: z.strictObject({ nodeIds: z.array(nodeId).optional() }),
-  nodeTools: z.strictObject({ nodeId, name: z.templateLiteral(["node:", z.string().regex(/^[a-z][a-zA-Z0-9]{0,63}$/)]), args: z.record(z.string(), z.json()) }),
+  nodeTools: z.strictObject({
+    nodeId,
+    // ACT: 函数名必须带 node: 前缀；裸名按 invalidArgs 拒绝并指出字段，不自动补前缀或改目标。
+    name: z.string().regex(/^node:[a-z][a-zA-Z0-9]{0,63}$/, "函数名需要 node: 前缀，且函数名使用小驼峰").transform((value): `node:${string}` => value as `node:${string}`),
+    args: z.record(z.string(), z.json()),
+  }),
+  // ACT: 只读节点投影与写调用形状一致，是否受理由宿主按共享只读白名单裁决。
+  readNodeTool: z.strictObject({
+    nodeId,
+    name: z.string().regex(/^node:[a-z][a-zA-Z0-9]{0,63}$/, "函数名需要 node: 前缀，且函数名使用小驼峰").transform((value): `node:${string}` => value as `node:${string}`),
+    args: z.record(z.string(), z.json()),
+  }),
 };
 
 export type CanvasOperationName = keyof typeof canvasSchemas;
@@ -88,7 +99,8 @@ export const canvasOperations = [
   { name: "findCanvasNodes", label: "查找画布节点", description: "按 query（节点 ID 或完整名称）、types 和 selectedOnly 筛选节点，省略筛选时分页列举；返回 nodes 简要信息，其中名称预览最多 512 字符，不返回正文和函数定义。limit 默认 30、最多 100，每次最多扫描 2000 个节点。totalNodes 是画布节点总数而非命中数；selectedOnly 按各页读取时的选择状态筛选，并非冻结快照。即使 nodes 为空，hasMore 为 true 仍须使用 nextCursor 继续扫描。处理全部节点时逐批完成并保留摘要和游标，避免将各页详情不断堆进上下文。", parameters: canvasSchemas.findCanvasNodes },
   { name: "getCanvasNodes", label: "读取节点详情", description: "按已知且不重复的 nodeIds 读取最多 20 个节点，fields 默认 label/type/position；按需指定 ports、data、outputs。dataKeys 仅选择 data 的自身属性。path 可读取投影字段下的嵌套值，如 ['data','promptModel']，仅访问自身属性，ports 对应 data.handles。path 返回 value，数组/对象按 valueOffset/valueLimit 分页（默认 30、最多 100），字符串按 textOffset/textLimit 分段（默认 1000、最多 4000 字符）。textOffset 或 valueOffset 大于 0 时必须提供 path。检查每节点 truncated 的路径、total、nextOffset，沿该路径继续读取，不能把截断当完整。已有文本文件路径应交给文件读取工具。响应受 64 KiB 限制，hasMore 时保留参数用 nextCursor 继续。", parameters: canvasSchemas.getCanvasNodes },
   { name: "getCanvasEdges", label: "读取画布连线", description: "分页读取 nodeIds 相关的局部连线；direction 为 incoming/outgoing/both，默认 both。省略 nodeIds 时分页遍历全图连线，limit 默认 100、最多 200，每次最多扫描 2000 条边。totalEdges 是画布连线总数而非命中数。返回 edges 与分页信息，空 edges 但 hasMore 为 true 时继续 nextCursor。查询上游时逐层限制范围，不一次展开整张图。", parameters: canvasSchemas.getCanvasEdges },
-  { name: "getNodeTools", label: "查询节点函数", description: "按最多 20 个不重复的 nodeIds 查询实际注册的函数；names 可筛选完整 node:函数名，limit 默认 20、最多 50。返回 nodeTools，每项含 nodeId/name/description/parameters；函数 schema 保持完整，单项过大时明确报错。根据查询到的 schema 构造参数再调用 nodeTools，不猜测函数名或参数。hasMore 时用 nextCursor 继续。", parameters: canvasSchemas.getNodeTools },
+  { name: "getNodeTools", label: "查询节点函数", description: "根据节点 ID 和所需函数名查询参数定义，再按实际 schema 调用 nodeTools；不猜测函数名或参数。", parameters: canvasSchemas.getNodeTools },
+  { name: "readNodeTool", label: "只读调用节点函数", description: "通过只读通道调用内置导演台节点的纯读函数，只接受可信只读清单中的动作（getShotPlan、listPlans、listAnchors、readDirector、getDirectorJob）；先由 getNodeTools 读取实际 parameters 再填写 args。写动作、生成和导出不能走本通道，必须继续使用 nodeTools；同名第三方节点不接受读取。读取不修改画布或落盘，返回值由节点函数决定。", parameters: canvasSchemas.readNodeTool },
   { name: "addCanvas", label: "新增画布", description: "在当前工作区创建空白画布 JSON 并切换到新画布。name 可选且不含 .json 扩展名；省略时自动使用未占用的画布N，同名文件不会被覆盖。返回新画布状态，本轮后续调用可继续新增节点。", parameters: canvasSchemas.addCanvas },
   { name: "switchCanvas", label: "切换画布", description: "先从 getCanvas({include:['canvases']}) 分页获取 canvasId，再切换激活画布。等待当前修改保存，返回新画布概览，本轮后续操作继续作用于新画布。", parameters: canvasSchemas.switchCanvas },
   { name: "renameCanvas", label: "重命名画布", description: "重命名当前工作区画布，同时修改对应 JSON 文件名。省略 canvasId 时重命名激活画布；name 不含 .json 扩展名。不会覆盖已有文件，返回操作后的激活画布概览。", parameters: canvasSchemas.renameCanvas },
@@ -103,3 +115,16 @@ export const canvasOperations = [
   { name: "fitCanvas", label: "适应画布", description: "调整激活画布视口以展示 nodeIds 指定的节点；省略 nodeIds 则展示全部节点。返回 fitted、viewport、nodeCount，传入 nodeIds 时另返回最多 100 项 nodeIds 和 truncated；截断只影响回执。", parameters: canvasSchemas.fitCanvas },
   { name: "nodeTools", label: "调用节点函数", description: "调用激活画布节点注册的 node:functionName。先通过 getNodeTools 读取该节点实际函数的完整 parameters，再按 schema 填写 args。新建节点可在同轮查询和调用；不要通过修改画布 JSON 代替节点函数。返回值由具体业务函数决定，五个画布读取工具的 64 KiB 限制不适用于此执行入口。", parameters: canvasSchemas.nodeTools },
 ] as const;
+
+/** 发现结果附带的合法调用轮廓：宿主与 Agent 按同一外壳调用，不猜函数名与参数位置。 */
+export function nodeToolCallOutline(nodeId: string, functionNames: readonly string[]) {
+  return functionNames.map(name => ({ nodeId, name: name.startsWith("node:") ? name : `node:${name}`, args: {} }));
+}
+
+/** 调用前显式检查函数全名；裸名给出字段级提示，不自动改写。 */
+export function assertNodeToolCallName(name: string) {
+  if (!/^node:[a-z][a-zA-Z0-9]{0,63}$/.test(name)) {
+    throw Object.assign(new Error("函数名需要 node: 前缀（例如 node:getShotPlan），本次调用未执行"), { code: "invalidArgs", fieldPath: "name", status: 400 });
+  }
+  return name;
+}

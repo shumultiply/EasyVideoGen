@@ -11,6 +11,10 @@ metadata:
 
 This skill owns narrative content: how the story holds together, how characters act, where dialogue lands, and how narrative shots are organized. Scope confirmation, asset preparation, generation, adoption, timeline, and export follow the workflow skill; character, scene, prop, and style asset templates follow the production skill. Model capabilities, interface protocols, reference slots, duration, and audio support come from the real tools and vendor adapters available in the current run; do not hard-code them here.
 
+> Mode rule: in unattended mode, the main Agent completes the same quality gates itself and adopts the recommended option to continue, without waiting for human confirmation; real payment, permission, and irreversible-operation authorization are still enforced by the server. A `delegatedToAgent` answer means the decision was handed back to the main Agent, not that the step was skipped or failed.
+>
+> Review rule: when the user explicitly asks for review first, ordinary mode shows the real version and waits for the user's reply before continuing. When the user has not asked to review first, proceed directly within the confirmed scope and authorization; do not impose fixed stage approvals. Real choices, actions beyond existing authorization, irreversible operations, and paid generation still need actual authorization; an ordinary "continue" does not grant new payment authorization.
+
 ## When to use
 
 - The user asks for a drama, short film, motion comic, story adaptation, or continuous character performance.
@@ -27,7 +31,7 @@ Do not load this skill for ordinary Q&A, pure canvas work, a single asset image,
 4. **Performance**: turn emotion into action, reaction, pause, and audible sound; each beat states who does what, to whom, and with what result. Avoid people standing still and talking.
 5. **Dialogue**: every line needs a speaker, a purpose, and forward movement. When a line crosses beats, cuts, or overlaps action, state its time position. A drama cannot use "no dialogue" to avoid conflict.
 6. **Storyboard**: decide the generation unit before writing shots. The same scene, continuous time and space, and the same group of characters should normally be one continuous segment; split only for a real scene change, time jump, or rebuilt viewpoint. Preserve character, costume, props, space, lighting, and time continuity across shots.
-7. **Character continuity**: reuse adopted active character anchors across shots; do not redesign the character in every shot. Narrative keyframes bind the corresponding active anchor in real subject order, including back views, profiles, and two-character shots. Build a master and let the user adopt it before keyframes. When mixed reference images cannot prove character identity, resolve the binding first; never guess by array index.
+7. **Character continuity**: reuse adopted active character anchors across shots; do not redesign the character in every shot. Narrative keyframes bind the corresponding active anchor in real subject order, including back views, profiles, and two-character shots. Build a master, adopt it within current authorization and the review requirement (wait for confirmation only when the user explicitly asked to review first), then generate keyframes. When mixed reference images cannot prove character identity, resolve the binding first; never guess by array index.
 
 ## Reading order
 
@@ -42,11 +46,11 @@ Do not load this skill for ordinary Q&A, pure canvas work, a single asset image,
 
 - You may split, merge, time, design blocking, and add physical execution detail. You may not add, delete, replace, reorder, or change the recipient of story events, prop origin, or ambiguous identities.
 - Do not invent actions the source does not contain for smoothness; do not remove existing actions, reactions, pauses, or empty shots for duration.
-- Keep uncertain information at its original level of abstraction; when the user must decide, use askUser with concrete options instead of asking in prose.
-- Before formal drama generation, confirm that the four conflict questions hold. After entering the ShotIR/A9 pipeline, compile the body with the real tool; billing starts only after the user approves the final prompt in the generation confirmation card. Never hand-write A9 or use a boolean field or node tool to fake confirmation.
+- Keep uncertain information at its original level of abstraction; when the user must decide, use askUser with concrete options instead of asking in prose; when unattended mode is on, proceed with the recommended option instead of waiting for confirmation.
+- Before formal drama generation, confirm that the four conflict questions hold. After entering the ShotIR/A9 pipeline, compile the body with the real tool. The final prompt is shown in full in the generation confirmation card: ordinary mode bills only after explicit user approval; in unattended mode the server releases it under the current valid authorization, budget, and hard gates without waiting for human confirmation. Never hand-write A9 or use a boolean field or node tool to fake confirmation.
 - Visual quality, character likeness, and performance still require real image/video frame checks; code validation is not visual acceptance.
 
 ## Delivery
 
-- Write scripts, dialogue, storyboards, and prompt bodies into real text nodes or workspace files; do not present a chat summary as the final text.
+- Write scripts, dialogue, storyboards, and prompt bodies into real text nodes or workspace files, or as the final Prompt compiled by the generation tool for confirmation; do not present a chat summary as the final text.
 - Distinguish generated, spot-checked, and user-adopted. Mark videos not watched, audio not heard, and dialogue not verified as unverified.

@@ -122,6 +122,7 @@
         "x-sender": "^1.4.6",
       },
       "devDependencies": {
+        "@easyvideogen/file": "workspace:*",
         "@types/lodash-es": "^4.17.12",
         "@types/three": "0.184.0",
         "@vitejs/plugin-vue": "^6.0.8",
@@ -302,6 +303,7 @@
       "dependencies": {
         "@easyvideogen/file": "workspace:*",
         "@easyvideogen/i18n": "workspace:*",
+        "@easyvideogen/node-shared": "workspace:*",
         "@modelcontextprotocol/client": "^2.0.0",
         "@modelcontextprotocol/core": "^2.0.0",
         "@modelcontextprotocol/node": "^2.0.0",
@@ -356,6 +358,7 @@
       "name": "@easyvideogen/node-shared",
       "version": "0.0.0",
       "dependencies": {
+        "@easyvideogen/file": "workspace:*",
         "@form-create/element-ui": "^3",
         "@tabler/icons-vue": "^3.46.0",
         "dompurify": "3.4.16",
@@ -731,6 +734,7 @@
       "version": "2.0.0",
       "dependencies": {
         "@easyvideogen/ffmpeg": "workspace:*",
+        "@easyvideogen/node-shared": "workspace:*",
         "zod": "^4.6.2",
       },
       "devDependencies": {

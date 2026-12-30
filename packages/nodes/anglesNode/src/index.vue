@@ -46,8 +46,8 @@
             <el-radio-button v-for="item in DISTANCE_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</el-radio-button>
           </el-radio-group>
         </div>
-        <el-text v-if="assetsError" type="danger" size="small">{{ assetsError }}</el-text>
-        <el-text type="info" size="small">只输出指定角度视图提示词；身份一致性由角色锚点/三视图节点提供，两者可同连一个生图节点。</el-text>
+        <el-text v-if="assetsError" type="warning" size="small">{{ assetsError }}</el-text>
+        <el-text type="info" size="small">只输出指定角度视图提示词；身份一致性由角色锚点节点提供，两者可同连一个生图节点。</el-text>
       </div>
     </template>
   </nodeSkeleton>

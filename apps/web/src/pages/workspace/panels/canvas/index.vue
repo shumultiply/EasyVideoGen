@@ -69,8 +69,26 @@
         <router-link class="canvasOverlayAction" to="/home">前往首页打开项目</router-link>
       </div>
       <div v-else-if="!canvasId" class="canvasOverlay" role="status" @contextmenu.prevent @dragover.prevent @drop.prevent>
-        <span>当前项目还没有打开画布。可新建画布，或从左上角选择已有画布。</span>
-        <el-button type="primary" :loading="creatingEmptyCanvas" :disabled="creatingEmptyCanvas" @click="createCanvasFromEmptyState">新建画布</el-button>
+        <!-- ACT: 没有可打开的画布时区分“损坏/加载失败”和真的没有画布，不能显示成空画布诱导新建顶替。 -->
+        <template v-if="damagedCanvases.length">
+          <span>项目里有 {{ damagedCanvases.length }} 个画布文件无法解析；原文件未被修改，也不会被自动覆盖：</span>
+          <ul class="damagedCanvasList">
+            <li v-for="canvas in damagedCanvases" :key="canvas.id">
+              <strong>{{ canvas.id }}</strong><span>：{{ canvas.corruptReason || "JSON 无法解析" }}</span>
+              <el-button text size="small" @click="backupDamagedCanvas(canvas.id)">另存备份</el-button>
+            </li>
+          </ul>
+          <span>请先另存备份，再到“文档”面板打开原文件修复 JSON；也可以新建画布，损坏文件仍会保留在列表里。</span>
+          <el-button type="primary" :loading="creatingEmptyCanvas" :disabled="creatingEmptyCanvas" @click="createCanvasFromEmptyState">新建画布</el-button>
+        </template>
+        <template v-else-if="canvasLoadError">
+          <span>画布列表加载失败：{{ canvasLoadError }}</span>
+          <el-button size="small" @click="reloadCanvasList">重试</el-button>
+        </template>
+        <template v-else>
+          <span>当前项目还没有打开画布。可新建画布，或从左上角选择已有画布。</span>
+          <el-button type="primary" :loading="creatingEmptyCanvas" :disabled="creatingEmptyCanvas" @click="createCanvasFromEmptyState">新建画布</el-button>
+        </template>
       </div>
       <canvasEmpty
         v-if="active && !settingsVisible && !canvasReadOnly && project?.directory && canvasReady && !flow.getNodes.value.length"
@@ -87,9 +105,10 @@
         :canvasId="canvasId"
         :directory="project?.directory"
         :readOnly="canvasReadOnly"
+        :zoomHint="zoomWheelHint"
         :batchHistory="canvasHistory.batch"
         @update:showEdges="edgeDisconnect = undefined" />
-      <panel class="lineageDock" position="top-left" @dblclick.stop>
+      <panel class="lineageDock" position="top-left" :style="lineageDockStyle" @dblclick.stop>
         <el-card class="lineageToggleCard" shadow="never" :bodyStyle="{ padding: '1px 4px' }">
           <el-button
             class="lineageToggle"
@@ -134,7 +153,8 @@
         ref="selectionToolbarRef"
         :batchHistory="canvasHistory.batch"
         :getSignal="() => canvasController.signal"
-        :disabled="canvasReadOnly || !canvasId || !project?.directory" />
+        :disabled="canvasReadOnly || !canvasId || !project?.directory"
+        @delete="deleteSelectedNodes" />
       <nodeSearch ref="nodeSearchRef" :disabled="!active || settingsVisible || !canvasId || !project?.directory" />
     </vue-flow>
     <materialMapping
@@ -145,9 +165,20 @@
       :apply="applyMaterialMapping"
       @close="materialMappingVisible = false" />
     <el-alert v-if="canvasReadOnly" class="canvasReadOnlyNotice" title="当前画布由更高版本创建，已只读打开；原文件不会被覆盖。请使用兼容版本编辑。" type="warning" :closable="false" showIcon />
-    <el-alert v-if="canvasConflictVisible" class="canvasConflictNotice" :title="workspaceConflictMessage" type="error" :closable="false" showIcon>
+    <!-- ACT: 仍有可打开画布时也要提示损坏文件，避免用户以为画布丢失。 -->
+    <el-alert v-if="canvasId && damagedCanvases.length" class="canvasDamagedNotice" type="warning" :closable="false" showIcon>
+      <template #title>{{ damagedCanvases.length }} 个画布文件无法解析，原文件未被修改，也不会被自动覆盖。</template>
+      <div v-for="canvas in damagedCanvases" :key="canvas.id" class="damagedCanvasRow">
+        <span class="damagedCanvasPath" :title="canvas.corruptReason">{{ canvas.id }}：{{ canvas.corruptReason || "JSON 无法解析" }}</span>
+        <el-button text size="small" @click="backupDamagedCanvas(canvas.id)">另存备份</el-button>
+      </div>
+    </el-alert>
+    <el-alert v-if="canvasConflictVisible" class="canvasConflictNotice" :title="canvasConflictMessage" type="warning" :closable="false" showIcon>
       <el-button text size="small" @click="reloadConflictingCanvas">{{ workspaceConflictActions.reload }}</el-button>
       <el-button text size="small" @click="saveConflictingCanvasCopy">{{ workspaceConflictActions.saveCopy }}</el-button>
+    </el-alert>
+    <el-alert v-if="canvasBridgeWriteBlocked && !canvasConflictVisible" class="canvasConflictNotice" :title="canvasBridgeWriteBlocked.message" type="warning" :closable="false" showIcon>
+      <el-button text size="small" @click="reloadBlockedCanvas">重新载入画布</el-button>
     </el-alert>
     <el-dialog :modelValue="!!assetSelection" class="referenceAssetDialog" title="全局素材库" width="min(1200px, 88vw)" alignCenter appendToBody destroyOnClose @update:modelValue="finishAssetSelection()">
       <assetLibrary :modelValue="!!assetSelection" expanded :canSelect="canSelectAsset" :selecting="assetSelecting" @select="selectAsset" />
@@ -156,7 +187,7 @@
       <el-button
         v-if="edgeDisconnect && findEdge(edgeDisconnect.id)"
         class="edgeDisconnect"
-        type="danger"
+        type="warning"
         circle
         aria-label="断开连接"
         title="断开连接"
@@ -174,7 +205,7 @@
 
 <script setup lang="ts">
 import { t, translate } from "@easyvideogen/i18n/vue";
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, onScopeDispose, provide, ref, shallowReactive, shallowRef, watch } from "vue";
+import { computed, inject, markRaw, nextTick, onBeforeUnmount, onMounted, onScopeDispose, provide, ref, shallowReactive, shallowRef, watch, type ShallowRef } from "vue";
 import axios from "axios";
 import { debounce } from "lodash-es";
 import { ElMessage, ElMessageBox } from "element-plus";
@@ -205,7 +236,7 @@ import {
   type XYPosition,
 } from "@vue-flow/core";
 import { Background } from "@vue-flow/background";
-import { useCanvasTools } from "./useCanvasTools";
+import { rememberCanvasWriteRevision, useCanvasTools } from "./useCanvasTools";
 import type { CanvasContext } from "@easyvideogen/tool-canvas/runtime";
 import { loadNodeComponent } from "./loadNodeComponent";
 import { useCanvasHistory, historyDataKey } from "./useCanvasHistory";
@@ -216,7 +247,7 @@ import saveFile from "@/lib/saveFile";
 import { dropLegacyVideoInputEdges } from "./canvasFiles";
 import { canvasSchemaVersion, readCanvas } from "./canvasMigration";
 import { cascadeNodePosition } from "./nodePlacement";
-import { isWorkspaceConflict, workspaceConflictActions, workspaceConflictMessage } from "@/lib/workspaceConflict";
+import { isWorkspaceConflict, workspaceBaselineMissingMessage, workspaceConflictActions, workspaceConflictCode, workspaceConflictMessage } from "@/lib/workspaceConflict";
 import nodeMenu from "./components/nodeMenu.vue";
 import remoteNode from "./components/remoteNode.vue";
 import canvasMenu from "./components/canvasMenu.vue";
@@ -236,10 +267,10 @@ import type { NodeDocumentContext, NodeDocumentState } from "@easyvideogen/nodes
 import { useNodeToolsContext } from "@easyvideogen/nodes-scaffold/nodeTools";
 import { useWorkspaceStore } from "@/stores/workspace";
 import { generalSettings } from "@/stores/settings";
-import { getShortcutBindings, shortcutLabel, shortcutPressed } from "@/lib/canvasShortcuts";
+import { getShortcutBindings, shortcutLabel, shortcutPressed, wheelZoomHint } from "@/lib/canvasShortcuts";
 import { canvasCommandDefinitions, createCommandRegistry, type CommandContext } from "@/lib/commands";
-import useWorkspaceFiles from "@/lib/workspaceFiles";
-import { createClipboardMediaFile, dropCanvasFiles, getCanvasFileType, getClipboardMediaFiles, importCanvasFiles, isCanvasFileDrag } from "./canvasDrop";
+import useWorkspaceFiles, { type WorkspaceWriteAuthority } from "@/lib/workspaceFiles";
+import { dropCanvasFiles, getCanvasFileType, getClipboardMediaFiles, importCanvasFiles, isCanvasFileDrag } from "./canvasDrop";
 import "@vue-flow/core/dist/style.css";
 import "@vue-flow/core/dist/theme-default.css";
 import "@vue-flow/minimap/dist/style.css";
@@ -261,6 +292,23 @@ const canvasId = ref("");
 const canvasReadOnly = ref(false);
 const nodeMenuRef = ref<InstanceType<typeof nodeMenu>>();
 const canvasMenuRef = ref<InstanceType<typeof canvasMenu>>();
+/** ACT: 画布列表由画布宿主共享；损坏画布必须在这里可见并提示，不能只留在菜单内部。 */
+type CanvasListEntry = { id: string; name: string; corrupt?: boolean; corruptReason?: string };
+const canvasList = inject<ShallowRef<CanvasListEntry[]>>("canvasList", shallowRef<CanvasListEntry[]>([]));
+const damagedCanvases = computed(() => canvasList.value.filter(canvas => canvas.corrupt));
+const canvasLoadError = computed(() => canvasMenuRef.value?.loadError || "");
+/** ACT: 损坏时只有明确的“另存备份”操作；绝不写回原损坏文件。 */
+async function backupDamagedCanvas(canvasId: string) {
+  try {
+    await canvasMenuRef.value?.backupDamagedCanvas(canvasId);
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message : "另存备份失败");
+  }
+}
+/** ACT: 加载失败重试复用既有进入工作区的刷新路径，不另造画布状态修复逻辑。 */
+function reloadCanvasList() {
+  window.location.reload();
+}
 const creatingEmptyCanvas = ref(false);
 const canvasControlsRef = ref<InstanceType<typeof canvasControls>>();
 const selectionToolbarRef = ref<InstanceType<typeof selectionToolbar>>();
@@ -284,6 +332,8 @@ const zoomKeyPressed = ref(false);
 const panKeyPressed = ref(false);
 const selectionKeyPressed = ref(false);
 const defaultWheelZoom = computed(() => getShortcutBindings(generalSettings.value.canvasShortcuts.zoom).includes("None"));
+// ACT: 缩放提示跟随当前缩放修饰键，手工改键后随设置即时刷新。
+const zoomWheelHint = computed(() => wheelZoomHint(generalSettings.value.canvasShortcuts.zoom));
 const defaultDragPan = computed(() => getShortcutBindings(generalSettings.value.canvasShortcuts.pan).includes("None"));
 const selectedTool = defineModel<"move" | "hand">("selectedTool", { default: "move" });
 const handMode = computed(() => props.active && !props.settingsVisible && (selectedTool.value === "hand" || panKeyPressed.value));
@@ -296,12 +346,52 @@ const assetsVisible = ref(false);
 const lineageVisible = ref(false);
 const materialMappingVisible = ref(false);
 const assetLibraryRef = ref<InstanceType<typeof assetLibrary>>();
+const lineageDockOffset = ref<number>();
+const lineageDockStyle = computed(() => lineageDockOffset.value === undefined ? {} : { marginTop: `${lineageDockOffset.value}px` });
+let lineageDockResizeObserver: ResizeObserver | undefined;
+/** 素材库卡片是条件渲染的根节点，组件实例的 $el 可能仍是占位注释，只能按 DOM 取真实卡片。 */
+function libraryCard() {
+  return canvasElement.value?.querySelector<HTMLElement>(".assetLibrary");
+}
+function refreshLineageDockOffset() {
+  const root = canvasElement.value;
+  const library = libraryCard();
+  if (!assetsVisible.value || !root || !library || !library.getBoundingClientRect().height) {
+    lineageDockOffset.value = undefined;
+    return;
+  }
+  const rootRect = root.getBoundingClientRect();
+  const libraryRect = library.getBoundingClientRect();
+  if (!libraryRect.height) return;
+  // ACT: 素材库超过画布高度时实际底边已在视口外，偏移按画布下沿收敛，入口按钮仍可见。
+  lineageDockOffset.value = Math.max(60, Math.min(Math.ceil(libraryRect.bottom - rootRect.top + 8), Math.max(60, rootRect.height - 44)));
+}
+watch(assetsVisible, async visible => {
+  await nextTick();
+  lineageDockResizeObserver?.disconnect();
+  lineageDockResizeObserver = undefined;
+  const library = libraryCard();
+  if (visible && library && typeof ResizeObserver !== "undefined") {
+    lineageDockResizeObserver = new ResizeObserver(refreshLineageDockOffset);
+    lineageDockResizeObserver.observe(library);
+  }
+  refreshLineageDockOffset();
+}, { flush: "post", immediate: true });
 const edgeDisconnect = ref<{ id: string; x: number; y: number }>();
 const flow = useVueFlow(props.runtimeKey);
 const renderVisibleElements = computed(() => flow.nodes.value.length > 300);
 const nodeDocument: NodeDocumentContext = { targets: shallowReactive(new Map()), mounts: new Map(), states: shallowReactive(new Map()) };
 const canvasDirty = ref(false);
 const canvasSaveError = ref("");
+/** ACT: 最近一次成功落盘/装载的画布内容（不含 viewport）；用于判断回退后是否还需普通保存。 */
+let lastSavedContentKey = "";
+function currentCanvasContentKey() {
+  const snapshot = toObject();
+  return JSON.stringify({ nodes: snapshot.nodes, edges: snapshot.edges });
+}
+function canvasContentMatchesSaved() {
+  return !!lastSavedContentKey && currentCanvasContentKey() === lastSavedContentKey;
+}
 const documentObservers = new Set<() => void>();
 onScopeDispose(() => { for (const release of documentObservers) release(); });
 provide("nodeDocument", nodeDocument);
@@ -470,34 +560,70 @@ async function selectAsset(entry: { name: string; path: string; type: string }) 
         if (importedId && !connected) {
           if (created && findNode(importedId) === created) flow.removeNodes(importedId, true);
           await useWorkspaceFiles(selection.directory).remove(`assets/${importedId}`, true).catch(cleanupError => {
-            if (cleanupError?.response?.data?.data?.code !== "ENOENT") ElMessage.error(cleanupError?.response?.data?.message || cleanupError.message);
+            if (cleanupError?.response?.data?.data?.code !== "ENOENT") ElMessage.warning(cleanupError?.response?.data?.message || cleanupError.message);
           });
         }
       }
     });
   } catch (error) {
-    if (!selection.signal.aborted) ElMessage.error(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
+    if (!selection.signal.aborted) ElMessage.warning(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : (error as Error).message);
   } finally {
     if (assetSelection.value === selection) assetSelecting.value = false;
   }
 }
+const canvasReady = computed(() => !!canvasId.value && !nodeListLoading.value && nodeLoads.size === 0);
 const createCanvasContext = useCanvasTools({
   availableNodes,
-  flushSave: flushCanvasSave,
+  flushSave: authority => flushCanvasSave(undefined, authority),
+  // ACT: 桥接写操作执行期间暂停无身份自动保存，身份保存失败时由调用方抛回服务端。
+  beginWrite: beginCanvasBridgeWrite,
+  endWrite: endCanvasBridgeWrite,
   isReadOnly: () => canvasReadOnly.value,
   menu() {
     if (!canvasMenuRef.value) throw new Error("画布菜单尚未就绪");
     return canvasMenuRef.value;
   },
   getCanvasBinding: () => ({ id: canvasId.value, signal: canvasController.signal }),
+  isReady: () => canvasReady.value && !canvasMenuRef.value?.loadError,
   resolveCanvasContext: id => props.resolveCanvasContext?.(id),
+  writeBlockedKind: () => canvasBridgeWriteBlocked.value?.kind ?? null,
+  // ACT: 被拒写已回退内存（仅 rejected；结果不明仍须重新载入核对）后恢复普通自动保存，不让一次参数错误长期阻断用户编辑。
+  writeRolledBack: () => {
+    if (canvasBridgeWriteBlocked.value?.kind !== "rejected") return;
+    canvasBridgeWriteBlocked.value = null;
+    canvasSaveError.value = "";
+    saveError = undefined;
+    // ACT: 回退后内容与已落盘版本一致时不再触发普通保存；用户并发编辑仍在时继续保存它们。
+    if (canvasContentMatchesSaved()) {
+      canvasDirty.value = false;
+      return;
+    }
+    scheduleCanvasSave();
+  },
+  writeUnconfirmed: () => {
+    if (canvasBridgeWriteBlocked.value?.kind === "unconfirmed") return;
+    const message = "画布写入结果待核对，请重新载入画布后再编辑";
+    canvasBridgeWriteBlocked.value = { kind: "unconfirmed", message };
+    canvasSaveError.value = message;
+  },
+  refreshCanvasFromDisk: async (expectedRevision, signal) => {
+    const directory = project.value?.directory;
+    const fileName = canvasId.value;
+    if (!directory || !fileName || canvasConflict || reloadingCanvas || bridgeWriteCount > 0 || savePaused) return;
+    const localRevision = canvasMenuRef.value?.getCanvasRevision(fileName) ?? "";
+    if (localRevision === expectedRevision) return;
+    // ACT: 本地有未保存内容时不能按磁盘覆盖；保留用户修改，待保存/重载流程处理冲突。
+    if (!canvasContentMatchesSaved()) return;
+    signal.throwIfAborted();
+    await reloadCanvasFromDisk(directory, fileName);
+  },
 });
 function getCanvasContext() {
   return canvasId.value || canvasMenuRef.value?.initialized ? createCanvasContext(canvasId.value, canvasController.signal, workspaceController.signal) : undefined;
 }
-const canvasReady = computed(() => !!canvasId.value && !nodeListLoading.value && nodeLoads.size === 0);
 provide("canvas", getCanvasContext);
 defineExpose({ canvasId, canvasReady, getCanvasContext, addNodeAtPointer, readDocumentNode, saveDocumentNode, mountDocumentNode, observeDocumentNode, prepareCanvasDelete, flushSave: flushCanvasSave, cancelSave: cancelCanvasSave,
+  getRecoveryRevision: () => canvasMenuRef.value?.getCanvasRevision(canvasId.value) ?? "",
   openNodeSearch: () => nodeSearchRef.value?.open(),
   exportCanvasWorkflow,
   syncCanvasPath: (previous: string, target: string) => canvasMenuRef.value?.syncCanvasPath(previous, target),
@@ -505,6 +631,8 @@ defineExpose({ canvasId, canvasReady, getCanvasContext, addNodeAtPointer, readDo
   getRetainedNodes: canvasHistory.getRetainedNodes,
   get canvasListReady() { return canvasMenuRef.value?.initialized ?? false; },
   get readOnly() { return canvasReadOnly.value; }, get saveBusy() { return savePaused; }, get loadError() { return canvasMenuRef.value?.loadError ?? ""; },
+  get writeBlocked() { return canvasBridgeWriteBlocked.value; },
+  reloadBlockedFromDisk,
 });
 
 async function exportCanvasWorkflow() {
@@ -694,23 +822,56 @@ function showEdgeDisconnect({ event, edge }: EdgeMouseEvent) {
   edgeDisconnect.value = { id: edge.id, x: event.clientX, y: event.clientY };
 }
 
+function canvasFileDropReason(target: EventTarget | null) {
+  if (!project.value?.directory) return "文件未导入：当前没有打开的项目，请先打开或新建项目，再将文件拖到画布空白处。";
+  if (!canvasId.value) return "文件未导入：当前没有打开的画布，请先新建或打开画布，再将文件拖到画布空白处。";
+  if (props.settingsVisible) return "文件未导入：当前设置面板不接受文件，请关闭设置面板后拖到画布空白处。";
+  if (canvasReadOnly.value) return "文件未导入：当前画布为只读，请在可编辑的画布空白处重试。";
+  if (!(target instanceof Element) || !target.closest(".vue-flow__pane")) return "文件未导入：这里不能放置文件，请拖到画布空白处重试。";
+  return "";
+}
+
 function dragFilesOver(event: DragEvent) {
-  if (!props.active || props.settingsVisible || canvasReadOnly.value || !canvasId.value || !project.value?.directory || !isCanvasFileDrag(event)) return;
-  if (!(event.target instanceof Element) || !event.target.closest(".vue-flow__pane")) return;
+  if (!props.active || !isCanvasFileDrag(event)) return;
   event.preventDefault();
   event.dataTransfer!.dropEffect = "copy";
-  return true;
 }
 
 async function dropFiles(event: DragEvent) {
+  if (!props.active || !isCanvasFileDrag(event)) return;
+  event.preventDefault();
+  const reason = canvasFileDropReason(event.target);
+  if (reason) {
+    ElMessage.warning(reason);
+    return;
+  }
   const directory = project.value?.directory;
-  if (canvasReadOnly.value || !directory || !dragFilesOver(event)) return;
+  if (!directory) return;
   try {
     await canvasHistory.batch(() => dropCanvasFiles(event, { directory, availableNodes: availableNodes.value, signal: canvasController.signal, flow }));
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "文件导入失败");
+    ElMessage.warning(error instanceof Error ? error.message : "文件导入失败");
   }
 }
+
+function handleSettingsFileDrop(event: DragEvent) {
+  if (!props.settingsVisible || !isCanvasFileDrag(event) || event.defaultPrevented) return;
+  event.preventDefault();
+  event.dataTransfer!.dropEffect = "copy";
+  if (event.type === "drop") ElMessage.warning(canvasFileDropReason(event.target));
+}
+
+function setSettingsFileDropGuard(visible: boolean) {
+  if (visible) {
+    window.addEventListener("dragover", handleSettingsFileDrop);
+    window.addEventListener("drop", handleSettingsFileDrop);
+  } else {
+    window.removeEventListener("dragover", handleSettingsFileDrop);
+    window.removeEventListener("drop", handleSettingsFileDrop);
+  }
+}
+watch(() => props.settingsVisible, setSettingsFileDropGuard, { immediate: true });
+onScopeDispose(() => setSettingsFileDropGuard(false));
 
 function selectFiles(position: { x: number; y: number }) {
   const directory = project.value?.directory;
@@ -725,7 +886,7 @@ function selectFiles(position: { x: number; y: number }) {
     try {
       await canvasHistory.batch(async () => { await importCanvasFiles(files, position, context); });
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : "文件导入失败");
+      ElMessage.warning(error instanceof Error ? error.message : "文件导入失败");
     }
   };
   input.click();
@@ -742,7 +903,7 @@ async function sendAssetToCanvas(entry: { name: string; path: string; type: stri
     await canvasHistory.batch(async () => { await importCanvasFiles([file], position, { directory, availableNodes: availableNodes.value, signal: canvasController.signal, flow }); });
   } catch (error) {
     if (!canvasController.signal.aborted) {
-      ElMessage.error(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : "文件导入失败");
+      ElMessage.warning(axios.isAxiosError<{ message: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : "文件导入失败");
     }
   }
 }
@@ -758,7 +919,7 @@ async function createCanvasFromEmptyState() {
   try {
     await menu.addCanvas();
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "新建画布失败");
+    ElMessage.warning(error instanceof Error ? error.message : "新建画布失败");
   } finally {
     creatingEmptyCanvas.value = false;
   }
@@ -777,7 +938,7 @@ async function changeHistory(direction: "undo" | "redo") {
     await canvasHistory[direction]();
     edgeDisconnect.value = undefined;
   } catch (error) {
-    ElMessage.error(
+    ElMessage.warning(
       axios.isAxiosError<{ message?: string }>(error)
         ? error.response?.data.message || "恢复画布失败"
         : error instanceof Error
@@ -796,7 +957,13 @@ let changedWhilePaused = false;
 let saveRevision = 0;
 let saveGeneration = 0;
 let canvasConflict = false;
+// ACT: Agent 桥接写操作执行期间暂停自动/去抖保存；计数支持并行生成调用。
+let bridgeWriteCount = 0;
 const canvasConflictVisible = ref(false);
+// ACT: EEXIST（本次没有基线）与 ESTALE（文件真被别人改过）要分开说，前者重载即可继续，后者才需要取舍。
+const canvasConflictMessage = ref(workspaceConflictMessage);
+// ACT: 桥接写失败后阻断普通自动保存，避免把“服务端判未执行/结果不明”的内容无身份写盘；明确重新载入后解除。
+const canvasBridgeWriteBlocked = ref<{ kind: "rejected" | "unconfirmed"; message: string } | null>(null);
 const conflictingCanvas = shallowRef<{ directory: string; fileName: string }>();
 let reloadingCanvas = false;
 const saveCanvas = debounce((directory: string, fileName: string) => {
@@ -805,12 +972,14 @@ const saveCanvas = debounce((directory: string, fileName: string) => {
   const generation = saveGeneration;
   // ACT: 同页保存按顺序完成，防止慢请求覆盖后续修改；跨窗口并发由 revision 条件写入校验。
   saving = saving.then(async () => {
-    if (canvasConflict || generation !== saveGeneration) return;
+    // ACT: 桥写进行中或被拒绝/结果不明时禁止无身份自动保存，避免把磁盘基线推进到身份写登记的版本之后。
+    if (canvasConflict || canvasBridgeWriteBlocked.value || bridgeWriteCount > 0 || generation !== saveGeneration) return;
     try {
       // 在实际写入前读取上一笔保存产生的新 revision，避免同窗口连续保存自我冲突。
       const expectedRevision = canvasMenuRef.value?.getCanvasRevision(fileName) ?? "";
       const nextRevision = await useWorkspaceFiles(directory).writeJsonSnapshot(fileName, { easyvideogenCanvas: true, schemaVersion: canvasSchemaVersion, nodes: flow.nodes, edges: flow.edges, viewport: flow.viewport }, expectedRevision);
       if (nextRevision) canvasMenuRef.value?.setCanvasRevision(nextRevision, fileName);
+      lastSavedContentKey = JSON.stringify({ nodes: flow.nodes, edges: flow.edges });
       saveError = undefined;
       canvasSaveError.value = "";
       if (revision === saveRevision) canvasDirty.value = false;
@@ -820,13 +989,13 @@ const saveCanvas = debounce((directory: string, fileName: string) => {
         saveGeneration++;
         saveError = err;
         conflictingCanvas.value = { directory, fileName };
-        canvasConflictVisible.value = true;
-        canvasSaveError.value = workspaceConflictMessage;
+        showCanvasConflict(err);
+        canvasSaveError.value = canvasConflictMessage.value;
         return;
       }
       saveError = err;
       canvasSaveError.value = axios.isAxiosError<{ message?: string }>(err) ? err.response?.data.message || err.message : err instanceof Error ? err.message : "画布保存失败";
-      ElMessage.error(
+      ElMessage.warning(
         axios.isAxiosError<{ message?: string }>(err)
           ? err.response?.data.message || "画布保存失败"
           : err instanceof Error
@@ -841,41 +1010,116 @@ function isCanvasConflict(error: unknown) {
   return isWorkspaceConflict(error);
 }
 
+function showCanvasConflict(error: unknown) {
+  canvasConflictMessage.value = workspaceConflictCode(error) === "EEXIST" ? workspaceBaselineMissingMessage : workspaceConflictMessage;
+  canvasConflictVisible.value = true;
+}
+
+/**
+ * ACT: 工作区写入口在真正落盘前拒绝的桥接错误码（基线、身份、代次、目标不符与并发新建冲突）。
+ * 这些失败不是用户保存冲突：Agent 重新读取画布后即可用新基线重试，不能进入冲突弹窗/重载流程。
+ */
+const bridgeWriteRejectionCodes = new Set([
+  "AGENT_BRIDGE_BASE_MISMATCH", "AGENT_BRIDGE_OP_UNKNOWN", "AGENT_BRIDGE_OP_NOT_DISPATCHED",
+  "AGENT_BRIDGE_OP_STALE_GENERATION", "AGENT_BRIDGE_KIND_MISMATCH", "AGENT_BRIDGE_SESSION_MISMATCH",
+  "AGENT_BRIDGE_TARGET_MISMATCH", "AGENT_BRIDGE_OP_IDENTITY_CONFLICT", "AGENT_BRIDGE_OP_IDENTITY_INVALID",
+  "AGENT_BRIDGE_IDENTITY_INCOMPLETE", "WORKSPACE_INTERNAL_RECORD", "ESTALE", "EEXIST",
+]);
+
+/** 服务端 4xx 业务码在响应体 data.code；本地错误没有响应体时返回 undefined。 */
+function workspaceResponseCode(error: unknown) {
+  const code = (error as { response?: { data?: { data?: { code?: unknown } } } } | undefined)?.response?.data?.data?.code;
+  return typeof code === "string" && code ? code : undefined;
+}
+
+function bridgeWriteRejection(error: unknown) {
+  const code = workspaceResponseCode(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : undefined);
+  return code && bridgeWriteRejectionCodes.has(code) ? code : undefined;
+}
+
+function workspaceErrorMessage(error: unknown, fallback: string) {
+  return axios.isAxiosError<{ message?: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : fallback;
+}
+
+/** ACT: 桥写失败分类：结果不明与写前拒绝都必须阻断后续无身份保存，等待重新载入核对。 */
+function classifyBridgeWriteFailure(error: unknown): "rejected" | "unconfirmed" {
+  const code = (error as { code?: string } | undefined)?.code;
+  if (code === "BRIDGE_WRITE_UNKNOWN") return "unconfirmed";
+  if (typeof code === "string" && (code.startsWith("AGENT_BRIDGE_") || code === "BRIDGE_WRITE_REJECTED" || code === "BRIDGE_IDENTITY_MISSING")) return "rejected";
+  if (axios.isAxiosError(error)) return !error.response || error.response.status >= 500 ? "unconfirmed" : "rejected";
+  // 本地执行前校验/参数错误没有副作用。
+  return "rejected";
+}
+
 function setCanvasHydrating(value: boolean) {
   reloadingCanvas = value;
+  // ACT: 一次完整装载（读取快照并换入画布）结束即视为重新载入核对，解除桥写阻断。
+  if (!value) {
+    canvasBridgeWriteBlocked.value = null;
+    lastSavedContentKey = currentCanvasContentKey();
+  }
+}
+
+// ACT: 读取磁盘快照并换入画布；保存冲突与桥写阻断都复用这条既有重载路径，成功后一并解除。
+async function reloadCanvasFromDisk(directory: string, fileName: string) {
+  saveCanvas.cancel();
+  saveGeneration++;
+  await saving;
+  const snapshot = await useWorkspaceFiles(directory).readTextSnapshot(fileName);
+  const { data, readOnly } = readCanvas(JSON.parse(snapshot.text));
+  if (directory !== project.value?.directory || fileName !== canvasId.value) return;
+  reloadingCanvas = true;
+  try {
+    canvasReadOnly.value = readOnly;
+    setNodes(data.nodes);
+    setEdges(dropLegacyVideoInputEdges(data.nodes, data.edges, directory, fileName).map(({ interactionWidth, ...edge }) => edge));
+    await setViewport(data.viewport);
+    await nextTick();
+    // 磁盘版本成为新的撤销基线，避免撤销把冲突前的旧内容再写回。
+    canvasHistory.reset();
+    canvasMenuRef.value?.setCanvasRevision(snapshot.revision, fileName);
+    lastSavedContentKey = currentCanvasContentKey();
+    saveError = undefined;
+    canvasSaveError.value = "";
+    canvasDirty.value = false;
+    canvasConflict = false;
+    canvasConflictVisible.value = false;
+    conflictingCanvas.value = undefined;
+    // ACT: 明确重新载入并成功换入磁盘内容后，解除桥写阻断，恢复可写。
+    canvasBridgeWriteBlocked.value = null;
+  } finally {
+    reloadingCanvas = false;
+  }
 }
 
 async function reloadConflictingCanvas() {
   const conflict = conflictingCanvas.value;
   if (!conflict) return;
   try {
-    const { directory, fileName } = conflict;
-    const snapshot = await useWorkspaceFiles(directory).readTextSnapshot(fileName);
-    const { data, readOnly } = readCanvas(JSON.parse(snapshot.text));
-    if (directory !== project.value?.directory || fileName !== canvasId.value) return;
-    reloadingCanvas = true;
-    try {
-      saveCanvas.cancel();
-      canvasReadOnly.value = readOnly;
-      setNodes(data.nodes);
-      setEdges(dropLegacyVideoInputEdges(data.nodes, data.edges, directory, fileName).map(({ interactionWidth, ...edge }) => edge));
-      await setViewport(data.viewport);
-      await nextTick();
-      // 磁盘版本成为新的撤销基线，避免撤销把冲突前的旧内容再写回。
-      canvasHistory.reset();
-      canvasMenuRef.value?.setCanvasRevision(snapshot.revision, fileName);
-      saveError = undefined;
-      canvasSaveError.value = "";
-      canvasDirty.value = false;
-    } finally {
-      reloadingCanvas = false;
-    }
-    canvasConflict = false;
-    canvasConflictVisible.value = false;
-    conflictingCanvas.value = undefined;
+    await reloadCanvasFromDisk(conflict.directory, conflict.fileName);
   } catch (reloadError) {
-    ElMessage.error(reloadError instanceof Error ? reloadError.message : "重新加载画布失败");
+    ElMessage.warning(reloadError instanceof Error ? reloadError.message : "重新加载画布失败");
   }
+}
+
+async function reloadBlockedCanvas() {
+  const directory = project.value?.directory;
+  const fileName = canvasId.value;
+  if (!directory || !fileName) return;
+  try {
+    await reloadCanvasFromDisk(directory, fileName);
+  } catch (reloadError) {
+    ElMessage.warning(reloadError instanceof Error ? reloadError.message : "重新加载画布失败");
+  }
+}
+
+/** 宿主文件操作前的一键重载：读取磁盘快照并换入，解除桥写阻断；失败时保持阻断并返回 false。 */
+async function reloadBlockedFromDisk() {
+  const directory = project.value?.directory;
+  const fileName = canvasId.value;
+  if (!directory || !fileName) return false;
+  await reloadCanvasFromDisk(directory, fileName);
+  return !canvasBridgeWriteBlocked.value;
 }
 
 async function saveConflictingCanvasCopy() {
@@ -902,7 +1146,7 @@ async function saveConflictingCanvasCopy() {
     }, true);
     ElMessage.success("本地画布已另存为副本；原画布仍有冲突，请重新加载后继续编辑。");
   } catch (error) {
-    if (error !== "cancel" && error !== "close") ElMessage.error(error instanceof Error ? error.message : "另存副本失败");
+    if (error !== "cancel" && error !== "close") ElMessage.warning(error instanceof Error ? error.message : "另存副本失败");
   }
 }
 
@@ -915,6 +1159,10 @@ function scheduleCanvasSave() {
     changedWhilePaused = true;
     return;
   }
+  // ACT: 桥写被拒绝/结果不明时只更新内存与脏标记，不再排无身份落盘；重新载入核对后解除。
+  if (canvasBridgeWriteBlocked.value) return;
+  // ACT: 桥接写操作执行期间不落无身份保存；结束回调按 dirty 再安排一次普通保存。
+  if (bridgeWriteCount > 0) return;
   const directory = project.value?.directory;
   if (directory && canvasId.value) saveCanvas(directory, canvasId.value);
 }
@@ -995,6 +1243,8 @@ watch(
     pointerPosition = undefined;
     resetCanvasKeys();
     if (directory !== previousDirectory || fileName !== previousFileName) canvasConflict = false;
+    // ACT: 切换工作区/画布视为离开原文档，清掉桥写阻断；新画布的成功装载会按需重新登记可写状态。
+    if (directory !== previousDirectory || fileName !== previousFileName) canvasBridgeWriteBlocked.value = null;
     // 同一实例只在重新装载画布时失效；重命名仅更新保存路径。
     if (directory !== previousDirectory || !fileName || !previousFileName) {
       canvasController.abort(new Error("画布已重新加载，本次画布调用已停止"));
@@ -1014,9 +1264,16 @@ watch(() => props.active, (active) => {
   resetCanvasKeys();
 }, { flush: "sync" });
 
-function flushCanvasSave(action?: () => Promise<void>): Promise<void> {
+function flushCanvasSave(action?: () => Promise<void>, authority?: WorkspaceWriteAuthority): Promise<void> {
+  // ACT: 桥写被拒绝/结果不明时，无身份的普通 flush 直接让位，避免把未确认内容写盘；带文件动作的显式流程在 saveCanvasState 里明确失败。
+  if (canvasBridgeWriteBlocked.value && !authority && !action) return Promise.resolve();
   // ACT: 完整保存及其文件操作串行执行，重命名暂停期间的显式保存也必须等待。
-  const next = flushing.then(() => saveCanvasState(action)).then(() => { if (!canvasConflict) canvasSaveError.value = ""; }, error => {
+  // ACT: Agent 发起的保存带桥接身份，写入口在同一文件锁内复核账本/代次/基线；失败零落盘。
+  // ACT: 身份不再挂到共享变量上，而是在串行链内直接整份直写，任意 saveCanvas.flush() 都无法抢先消费或残留身份。
+  const next = flushing.then(async () => {
+    if (authority) await writeCanvasWithAuthority(authority);
+    if (action) await saveCanvasState(action);
+  }).then(() => { if (!canvasConflict && !canvasBridgeWriteBlocked.value) canvasSaveError.value = ""; }, error => {
     canvasSaveError.value = axios.isAxiosError<{ message?: string }>(error) ? error.response?.data.message || error.message : error instanceof Error ? error.message : "画布保存失败";
     throw error;
   });
@@ -1024,8 +1281,115 @@ function flushCanvasSave(action?: () => Promise<void>): Promise<void> {
   return next;
 }
 
+function beginCanvasBridgeWrite() {
+  bridgeWriteCount++;
+  // 已排队的去抖保存可能带着 Agent 执行中的中间态，先取消；结束时按 dirty 重新安排。
+  saveCanvas.cancel();
+  // ACT: 作废已进入 saving 队列、但尚未通过 generation 检查的无身份保存，避免它在身份写前把磁盘基线推走。
+  saveGeneration++;
+}
+
+function endCanvasBridgeWrite() {
+  if (bridgeWriteCount > 0) bridgeWriteCount--;
+  if (bridgeWriteCount) return;
+  if (savePaused) {
+    // 正在进行的显式保存动作结束时会自行补一次保存。
+    changedWhilePaused = true;
+    return;
+  }
+  // ACT: 桥写被拒绝/结果不明时不能补无身份自动保存；等用户重新载入核对后解除。
+  if (canvasBridgeWriteBlocked.value) return;
+  if (!canvasDirty.value || saveCancelled || canvasConflict || reloadingCanvas || canvasReadOnly.value) return;
+  const directory = project.value?.directory;
+  if (directory && canvasId.value) saveCanvas(directory, canvasId.value);
+}
+
+// ACT: 带桥接身份的保存不经过共享去抖变量：先取消排队并等在途保存，再用当前整份快照与
+// 画布菜单 revision 作条件写入；409/其他失败原样抛出，Agent 调用以失败结束而不是误判成功。
+async function writeCanvasWithAuthority(authority: WorkspaceWriteAuthority) {
+  saveCanvas.cancel();
+  await saving;
+  if (saveCancelled) throw new Error("画布保存已取消");
+  if (canvasConflict) throw new Error("画布存在未解决的保存冲突，请重新打开画布后再试");
+  // ACT: 只读画布不能被身份写入覆盖；按“未执行”上报，服务端可重新授予执行权。
+  if (canvasReadOnly.value) throw Object.assign(new Error("高版本画布已只读打开，不能保存"), { code: "CANVAS_READ_ONLY" });
+  const directory = project.value?.directory;
+  const fileName = canvasId.value;
+  if (!directory || !fileName) throw new Error("画布尚未就绪，无法保存");
+  await Promise.all(flow.getNodes.value.map((node) => useNodeEvent(node.id, flow).emit("save")));
+  await nextTick();
+  if (saveCancelled) throw new Error("画布保存已取消");
+  const revision = saveRevision;
+  const snapshot = toObject();
+  try {
+    // ACT: 优先用下发冻结基线；本地 menu revision 可能已被无身份保存推进，拿去当 CAS 会与账本基线不一致。
+    // ACT: “(absent)” 表示下发时文件不存在，不能和本地空串/已有哈希做误判比对，交给写入口排他新建或 409。
+    const frozenRevision = authority.expectedRevision;
+    const localRevision = canvasMenuRef.value?.getCanvasRevision(fileName) ?? "";
+    const absentBaseline = frozenRevision === "(absent)";
+    if (frozenRevision && !absentBaseline && localRevision && frozenRevision !== localRevision) {
+      // ACT: 磁盘/本地版本已在下发后变化，本次身份写按未执行失败，让 Agent 重读后用新基线重试；不粘黄条。
+      throw Object.assign(new Error("文件基线在下发后已变化，本次写入未落盘；请重新读取后再保存"), { code: "AGENT_BRIDGE_BASE_MISMATCH" });
+    }
+    const expectedRevision = absentBaseline ? "" : (frozenRevision ?? localRevision);
+    const nextRevision = await useWorkspaceFiles(directory).writeJsonSnapshot(fileName, { easyvideogenCanvas: true, schemaVersion: canvasSchemaVersion, nodes: snapshot.nodes, edges: snapshot.edges, viewport: snapshot.viewport }, expectedRevision, authority);
+    if (nextRevision) {
+      canvasMenuRef.value?.setCanvasRevision(nextRevision, fileName);
+      // ACT: 回执使用本次写接口返回的 revision，不再保存后重读整份文件哈希。
+      rememberCanvasWriteRevision(authority.opId, nextRevision);
+    }
+    lastSavedContentKey = JSON.stringify({ nodes: snapshot.nodes, edges: snapshot.edges });
+    // ACT: 本次身份写已确认落盘，解除之前的桥写阻断。
+    canvasBridgeWriteBlocked.value = null;
+    saveError = undefined;
+    canvasSaveError.value = "";
+    if (revision === saveRevision) canvasDirty.value = false;
+  } catch (error) {
+    // ACT: 桥接写前的基线/身份/并发拒绝不是用户保存冲突：不设置 canvasConflict、不弹冲突，
+    // 保留错误码供回执按 notExecuted 上报；Agent 重新读取画布后可用新基线重试。
+    const rejectionCode = authority ? bridgeWriteRejection(error) : undefined;
+    if (rejectionCode) {
+      saveError = error;
+      canvasSaveError.value = workspaceErrorMessage(error, "画布保存被拒绝");
+      // ACT: 任何已下发但被拒绝的桥写都必须阻断无身份自动保存；否则内存里已改的节点会在同一次
+      // endCanvasBridgeWrite 后立刻被普通保存写盘，绕过这次拒绝。新的显式桥写仍可重新校验基线后恢复。
+      canvasBridgeWriteBlocked.value = { kind: "rejected", message: "画布保存被服务端拒绝，请重新载入画布核对后再编辑" };
+      throw Object.assign(new Error(canvasSaveError.value), { code: rejectionCode });
+    }
+    if (isCanvasConflict(error)) {
+      // ACT: 保存冲突优先于桥写阻断；冲突有独立的重新加载/另存副本流程。
+      canvasBridgeWriteBlocked.value = null;
+      canvasConflict = true;
+      saveGeneration++;
+      conflictingCanvas.value = { directory, fileName };
+      showCanvasConflict(error);
+      canvasSaveError.value = canvasConflictMessage.value;
+    } else if (!axios.isAxiosError(error) && typeof (error as { code?: unknown } | null)?.code !== "string") {
+      // ACT: 本地序列化/参数这类确认未发出的错误只返回给当前调用，不封锁后续独立自动保存。
+      saveError = error;
+      canvasSaveError.value = workspaceErrorMessage(error, "画布保存失败");
+    } else {
+      saveError = error;
+      // ACT: 桥写被拒绝或结果不明时，阻断后续无身份自动保存，提示用户先重新载入核对。
+      const kind = classifyBridgeWriteFailure(error);
+      const message = kind === "unconfirmed" ? "画布保存结果不明，请重新载入画布核对后再编辑" : "画布保存被拒绝，请重新载入画布核对后再编辑";
+      canvasBridgeWriteBlocked.value = { kind, message };
+      canvasSaveError.value = message;
+    }
+    throw error;
+  }
+}
+
 async function saveCanvasState(action?: () => Promise<void>) {
   if (saveCancelled) throw new Error("画布保存已取消");
+  // ACT: 桥写被拒绝/结果不明时禁止无身份写画布：普通 flush 直接让位，带文件动作的显式流程明确失败。
+  if (canvasBridgeWriteBlocked.value) {
+    if (action) throw new Error(canvasBridgeWriteBlocked.value.message);
+    return;
+  }
+  // ACT: Agent 身份写进行中不允许无身份保存推进磁盘版本；无 action 的普通 flush 直接让位，
+  // 等 endCanvasBridgeWrite/身份写结束后再落盘（带 action 的链式文件操作仍按其自身顺序执行）。
+  if (bridgeWriteCount > 0 && !action) return;
   // ACT: 只读画布只跳过写回与节点落盘，链式文件动作仍要执行（各动作内部自带只读校验），
   // 否则打开高版本画布后工作区的重命名/移动/删除会被这里静默吞掉。
   if (canvasReadOnly.value) {
@@ -1040,14 +1404,15 @@ async function saveCanvasState(action?: () => Promise<void>) {
     if (action) throw new Error("画布存在未解决的保存冲突，请重新打开画布后再试");
     return;
   }
-  if (saveError && project.value?.directory && canvasId.value) saveCanvas(project.value.directory, canvasId.value);
+  if (saveError && !bridgeWriteCount && project.value?.directory && canvasId.value) saveCanvas(project.value.directory, canvasId.value);
   if (action) savePaused = true;
   try {
     let revision: number;
     do {
       if (saveCancelled) throw new Error("画布保存已取消");
       revision = saveRevision;
-      if (changedWhilePaused && project.value?.directory && canvasId.value) {
+      // ACT: 桥接写操作执行期间不落无身份保存，避免把 Agent 执行中的中间态写盘并推进版本。
+      if (changedWhilePaused && !bridgeWriteCount && project.value?.directory && canvasId.value) {
         saveCanvas(project.value.directory, canvasId.value);
         changedWhilePaused = false;
       }
@@ -1063,7 +1428,8 @@ async function saveCanvasState(action?: () => Promise<void>) {
   } finally {
     if (action && !saveCancelled) {
       savePaused = false;
-      if (changedWhilePaused && project.value?.directory && canvasId.value) saveCanvas(project.value.directory, canvasId.value);
+      // ACT: 桥接写操作仍在执行时先不落盘，由 endCanvasBridgeWrite 在结束后补一次普通保存。
+      if (changedWhilePaused && !bridgeWriteCount && project.value?.directory && canvasId.value) saveCanvas(project.value.directory, canvasId.value);
       changedWhilePaused = false;
     }
   }
@@ -1139,7 +1505,7 @@ async function copySelectedNodes() {
     const edges = snapshot.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target));
     await copyNodesToClipboard(copies, edges, directory);
   } catch (error) {
-    if (!signal.aborted) ElMessage.error(error instanceof Error ? error.message : "节点复制失败");
+    if (!signal.aborted) ElMessage.warning(error instanceof Error ? error.message : "节点复制失败");
   } finally {
     copyingNodes = false;
   }
@@ -1188,7 +1554,7 @@ async function importCanvasContent(files: File[], position: { x: number; y: numb
     await canvasHistory.batch(async () => { await importCanvasFiles(files, position, { directory, availableNodes: availableNodes.value, signal: canvasSignal, flow }); });
     return true;
   } catch (error) {
-    if (!canvasSignal.aborted) ElMessage.error(error instanceof Error ? error.message : "剪贴板内容导入失败");
+    if (!canvasSignal.aborted) ElMessage.warning(error instanceof Error ? error.message : "剪贴板内容导入失败");
     return false;
   }
 }
@@ -1234,7 +1600,7 @@ async function pasteClipboardNode(position: { x: number; y: number }, command?: 
       ? t`无法读取剪贴板，请在画布上按 ${shortcutLabel(pasteShortcut)} 粘贴`
       : translate("无法读取剪贴板，请允许浏览器访问剪贴板");
     if (!canvasSignal.aborted)
-      ElMessage.error(
+      ElMessage.warning(
         error instanceof DOMException && error.name === "NotAllowedError" ? clipboardMessage : error instanceof Error ? error.message : "剪贴板内容粘贴失败"
       );
     return false;
@@ -1299,6 +1665,15 @@ function isCanvasTarget(target: Element | null) {
     && (target === document.body || target === document.documentElement || !!canvasElement.value?.contains(target));
 }
 
+function deleteSelectedNodes() {
+  const nodes = [...flow.getSelectedNodes.value];
+  const menu = nodeMenuRef.value;
+  if (!menu || !nodes.some(node => node.deletable !== false)) return;
+  void canvasHistory.batch(() => menu.deleteSelection(nodes)).catch(() => {
+    ElMessage.warning("节点删除没有完成，请稍后重试");
+  });
+}
+
 const canvasCommands = createCommandRegistry();
 const whenCanvasCommand = (context: CommandContext) =>
   props.active && !props.settingsVisible && !canvasReadOnly.value && !context.composing && !context.editable
@@ -1313,14 +1688,7 @@ const canvasCommandRuns: Partial<Record<(typeof canvasCommandDefinitions)[number
   handTool: () => { selectedTool.value = "hand"; },
   arrange: () => void canvasControlsRef.value?.arrangeNodes(),
   search: () => nodeSearchRef.value?.open(),
-  delete: () => {
-    const nodes = [...flow.getSelectedNodes.value];
-    const menu = nodeMenuRef.value;
-    if (!menu || !nodes.some(node => node.deletable !== false)) return;
-    void canvasHistory.batch(() => menu.deleteSelection(nodes)).catch((error) => {
-      ElMessage.error(error instanceof Error ? error.message : "节点删除失败");
-    });
-  },
+  delete: deleteSelectedNodes,
   copy: () => void copySelectedNodes(),
   paste: () => void pasteNodeAtCenter(),
   undo: () => void changeHistory("undo"),
@@ -1417,6 +1785,8 @@ onMounted(() => {
   void loadRemoteNodes();
 });
 onBeforeUnmount(() => {
+  lineageDockResizeObserver?.disconnect();
+  lineageDockResizeObserver = undefined;
   window.removeEventListener("keydown", updateCanvasKeys, true);
   window.removeEventListener("keyup", updateCanvasKeys, true);
   window.removeEventListener("blur", resetCanvasKeys);
@@ -1594,6 +1964,17 @@ const defaultEdgeOptions = markRaw({
 .canvas {
   width: 100%;
   height: 100%;
+  /* ACT: 拖拽连线或框选时浏览器会把节点文字一起选成品牌红选区，画布内容统一禁止文本选择；输入与可编辑区保留可选。 */
+  -webkit-user-select: none;
+  user-select: none;
+
+  :deep(input),
+  :deep(textarea),
+  :deep(select),
+  :deep([contenteditable]:not([contenteditable="false"])) {
+    -webkit-user-select: text;
+    user-select: text;
+  }
 
   .canvasConflictNotice {
     position: absolute;
@@ -1611,6 +1992,28 @@ const defaultEdgeOptions = markRaw({
     z-index: 5;
     width: min(640px, calc(100% - 24px));
     transform: translateX(-50%);
+  }
+
+  .canvasDamagedNotice {
+    position: absolute;
+    top: 104px;
+    left: 50%;
+    z-index: 5;
+    width: min(640px, calc(100% - 24px));
+    transform: translateX(-50%);
+
+    .damagedCanvasRow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .damagedCanvasPath {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   }
 
   &.canvasUnselected :deep(.vue-flow__viewport) {
@@ -1634,6 +2037,26 @@ const defaultEdgeOptions = markRaw({
     line-height: 1.6;
     text-align: center;
     cursor: default;
+
+    .damagedCanvasList {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: min(680px, 100%);
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      text-align: left;
+
+      li {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+        min-width: 0;
+      }
+      strong { color: var(--el-color-warning); }
+    }
 
     .canvasOverlayAction {
       padding: 8px 16px;

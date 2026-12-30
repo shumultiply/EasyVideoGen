@@ -34,6 +34,10 @@ interface ProviderModel<TRules extends readonly ProviderFormRule[] = readonly Pr
   id: string;
   label: string;
   type: ModelType;
+  /** 文本模型上下文窗口；未声明时由宿主按目录或默认值处理。 */
+  contextWindow?: number;
+  /** 文本模型最大输出 token；未声明时由宿主按目录或默认值处理。 */
+  maxOutputTokens?: number;
   /** 版本化适配器；没有登记时宿主必须在计费前拒绝，不得回退 generic。 */
   adapter?: MediaAdapter;
   think?: boolean;
@@ -93,7 +97,11 @@ type MediaInput =
   | { type: "base64"; data: string; mimeType: string; name?: string }
   | { type: "binary"; data: Uint8Array; mimeType: string; name?: string };
 
-type MediaAsset = MediaInput & { mediaType: "image" | "video" | "audio" };
+type MediaAsset = MediaInput & {
+  mediaType: "image" | "video" | "audio";
+  /** 仅用于本次进程内下载的供应商鉴权头；不得写入任务快照、日志或模型上下文。 */
+  downloadHeaders?: Record<string, string>;
+};
 
 type MediaImageInfo = { width: number; height: number; format: string };
 type MediaImageResizeOptions = { width?: number; height?: number; format?: "jpeg" | "png" | "webp"; quality?: number };
@@ -253,7 +261,8 @@ type ProviderJobRequest = {
  * 由宿主做有界重试；不可重试的错误直接返回 failed。
  */
 type ProviderJobResult =
-  | { status: "pending" | "started" | "attempt_failed"; error?: string }
+  | { status: "pending" | "started"; error?: string }
+  | { status: "attempt_failed"; error?: string; retryAfterMs?: number }
   | { status: "succeeded"; assets: MediaAsset[] }
   | { status: "failed"; error: string };
 

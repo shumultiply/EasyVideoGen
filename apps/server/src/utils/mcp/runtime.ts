@@ -8,7 +8,7 @@ import { dirname, resolve } from "node:path";
 import type { Socket } from "node:net";
 import type { Express } from "express";
 import conf, { bumpSettingsRevision } from "@/utils/conf";
-import { getMcpSettings } from "@/utils/mcp/control";
+import { getManagementToken, getMcpSettings } from "@/utils/mcp/control";
 import { closeMcpServers } from "@/utils/mcp/servers";
 
 let runtime: { app: Express; appOrigin: string; requestHeaders: Record<string, string>; server?: Server; sockets?: Set<Socket>; url?: string; port?: number; preferredPort?: number; file?: string; command: string; entry: string; error?: { cause: unknown; keepAddress: boolean } } | undefined;
@@ -45,6 +45,9 @@ export function initializeMcpRuntime(app: Express, url: string, entry: string, c
     conf.set("settings", { ...settings, mcp: { ...currentMcp, token } });
     bumpSettingsRevision();
   }
+  // ACT: 管理令牌在启动时生成并持久化，供独立 Server 的设置写接口与 MCP 管理 scope 使用；
+  // 只读 token 已存在时不轮换，避免页面保存因设置版本变化被 409。
+  getManagementToken();
   runtime = { app, appOrigin: new URL(url).origin, entry, command, requestHeaders: { ...requestHeaders } };
   return reloadMcpRuntime();
 }

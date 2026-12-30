@@ -63,7 +63,9 @@ flowchart LR
 
 ### 1. Install and first launch
 
-1. Install EasyVideoGen for your platform
+1. Install EasyVideoGen for your platform:
+   - **Windows**: run `EasyVideoGen-<version>-Setup.exe`
+   - **macOS**: open the DMG and drag `EasyVideoGen.app` into Applications
 2. Launch the app.
 3. Go to **Settings → Model Providers** and configure your own text, image, or video models.
 

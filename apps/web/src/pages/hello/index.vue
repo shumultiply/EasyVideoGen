@@ -6,6 +6,7 @@
         <header class="providerHeader">
           <el-button text :icon="IconArrowLeft" :disabled="saving" @click="view = 'welcome'">返回</el-button>
           <h1 id="welcomeTitle">配置语言模型</h1>
+          <p class="providerHint">这里只配置文本模型（对话与脚本）。图片、视频生成还需要在进入应用后到「设置 → 图片模型 / 视频模型」配置媒体供应商；未配置时节点里的模型下拉为空。</p>
         </header>
         <div class="providerBody">
           <languageModel />
@@ -22,6 +23,7 @@
       <div v-else class="welcomeContent">
         <h1 id="welcomeTitle">快速开始</h1>
         <p class="description">添加私有模型供应商，或直接开始创作。</p>
+        <p class="mediaHint">文本模型只用于对话与脚本。图片、视频生成还需要进入应用后到「设置 → 图片模型 / 视频模型」配置媒体供应商。</p>
 
         <el-button class="startButton" type="primary" :loading="saving" @click="completeSetup">进入应用</el-button>
         <div class="secondaryActions">
@@ -70,7 +72,7 @@ async function completeSetup() {
     await hello.complete();
     await router.replace("/home");
   } catch {
-    ElMessage.error("保存引导状态失败，请重试");
+    ElMessage.warning("保存引导状态失败，请重试");
   } finally {
     saving.value = false;
   }
@@ -119,6 +121,13 @@ async function completeSetup() {
           font-size: 28px;
           font-weight: 650;
         }
+
+        .providerHint {
+          margin: 8px 0 0;
+          color: var(--el-text-color-secondary);
+          font-size: 13px;
+          line-height: 1.7;
+        }
       }
 
       .providerBody {
@@ -144,10 +153,17 @@ async function completeSetup() {
       }
 
       .description {
-        margin: 0 0 32px;
+        margin: 0 0 12px;
         color: var(--el-text-color-secondary);
         font-size: 14px;
         line-height: 1.8;
+      }
+
+      .mediaHint {
+        margin: 0 0 32px;
+        color: var(--el-text-color-secondary);
+        font-size: 13px;
+        line-height: 1.7;
       }
 
       .buttonIcon {

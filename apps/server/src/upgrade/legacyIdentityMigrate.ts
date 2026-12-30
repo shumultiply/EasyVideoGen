@@ -34,6 +34,11 @@ function legacyTokenUpper(): string {
   return legacyToken().toUpperCase();
 }
 
+/** 旧画布根标记仍用于读取既有工程；迁移键表按该键名归一为新标记，不改动画布正文。 */
+export function legacyCanvasMarkerKey(): string {
+  return `${legacyToken()}Canvas`;
+}
+
 function legacyRedactSentinel(): string {
   return `__${legacyTokenUpper()}_REDACTED__`;
 }
@@ -52,7 +57,7 @@ export const LEGACY_WINDOWS_PROTOCOL_REG_KEY = `HKCU\\Software\\Classes\\${legac
 function legacyKeyMap(): Record<string, string | null> {
   const brand = legacyToken();
   return {
-    [`${brand}Canvas`]: "easyvideogenCanvas",
+    [legacyCanvasMarkerKey()]: "easyvideogenCanvas",
     [`${brand}Storyboard`]: "easyvideogenStoryboard",
     [`${brand}Image`]: "easyvideogenImage",
     [`${brand}ImageId`]: "easyvideogenImageId",

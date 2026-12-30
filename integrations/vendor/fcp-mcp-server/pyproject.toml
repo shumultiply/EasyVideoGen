@@ -1,0 +1,136 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fcp-mcp-server"
+
+
+
+version = "0.41.0"
+
+description = "AI tools for Final Cut Pro (MCP server): read, edit and generate FCPXML timelines from Claude. 15 grouped tools (111 operations): timeline analysis, batch editing, QC, generation, multi-track, NLE export, media relink, .fcpxmld bundles, media analysis (silence, beats, shot boundaries, Whisper or ElevenLabs transcripts), a SQLite cache, proxy preview with source-media checks, an export watch folder, EDL import, an undo journal, a review gate on delivery, bulk organize, shot search with offline captions."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "DareDev256", email = "dev@jamesdare.com"}
+]
+keywords = ["final-cut-pro", "final-cut-pro-ai", "fcpx", "fcpxml", "mcp", "video-editing", "video-review", "ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video",
+]
+requires-python = ">=3.10"
+dependencies = [
+    # BOTH bounds are load-bearing — keep this pin in sync with requirements.txt.
+    #
+    # Lower bound 1.21.1: mcp 1.3.0-1.21.0 import pydantic's private
+    # `_typing_extra.eval_type_backport` (fastmcp/utilities/func_metadata.py),
+    # which pydantic 2.14.0 removed. Those releases ImportError at startup next
+    # to any current pydantic, and the MCP client just reports "disconnected"
+    # with no traceback. 1.21.1 is the first release without that import.
+    #
+    # server.py also imports `mcp.server.lowlevel.helper_types.ReadResourceContents`
+    # (mcp 1.3.0+) with deliberately no try/except fallback: it is what lets
+    # `preview://` return a real text/html mime type, and degrading to
+    # text/plain would silently break the timeline preview instead of failing.
+    #
+    # No upper bound. mcp 2.0.0 (2026-07-28) removed the low-level Server
+    # decorator API this server was built on; fcpxml/mcp_compat.py registers
+    # against whichever API the installed SDK exposes, and CI runs the full
+    # suite on both the declared floor and 2.x (issue #9). Restore a ceiling
+    # only if a future release breaks something the shim cannot absorb — and
+    # add the failing case to tests/test_mcp_compat.py first.
+    "mcp>=1.21.1",
+    "defusedxml>=0.7.1",
+]
+
+[project.optional-dependencies]
+intelligence = [
+    "librosa>=0.10.0",
+]
+transcribe = [
+    "faster-whisper>=1.0.0",
+    # faster-whisper 1.2.1 calls av.open(metadata_errors=...), which PyAV 19
+    # removed, so every fresh install decoded no audio at all and each clip
+    # read "untranscribable" (SYSTRAN/faster-whisper#1738; fixed upstream but
+    # unreleased as of 1.2.1). Lift this once a faster-whisper release that
+    # decodes with PyAV 19 is the floor above.
+    "av<19",
+]
+scenes = [
+    # NOT scenedetect[opencv]: PySceneDetect 0.7 has no `opencv` extra (it
+    # ships `pyav` and `moviepy`, and depends on opencv-python outright).
+    # pip only WARNS on a nonexistent extra, so `.[scenes]` installed fine
+    # and the typo survived from 0.18.0 until the extras CI job below read
+    # the warning it had been printing the whole time.
+    "scenedetect>=0.7.0",
+]
+find = [
+    "mlx-vlm>=0.1.0",
+    "numpy",
+]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+    "black>=23.0.0",
+    "ruff>=0.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/DareDev256/fcp-mcp-server"
+Repository = "https://github.com/DareDev256/fcp-mcp-server.git"
+Issues = "https://github.com/DareDev256/fcp-mcp-server/issues"
+Changelog = "https://github.com/DareDev256/fcp-mcp-server/blob/main/CHANGELOG.md"
+
+[project.scripts]
+fcp-mcp-server = "server:main_sync"
+
+[tool.setuptools]
+py-modules = ["server"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+# tools* is NOT optional. server.py imports it at module scope, so a wheel
+# built without it raises ModuleNotFoundError before the server can answer
+# initialize — and the MCP client reports only "Connection closed". Four
+# releases (0.19.2 through 0.21.0) shipped that way because the failure is
+# invisible from a git checkout, where tools/ is found in the working
+# directory. tests/test_packaging.py builds a wheel and imports it out of a
+# clean directory; the publish workflow installs the built wheel into a fresh
+# venv and starts the server before uploading.
+include = ["fcpxml*", "tools*"]
+
+[tool.setuptools.package-data]
+# The proof images (0.32) draw their text with this bundled bitmap face
+# (Spleen, BSD-2-Clause; the licence ships beside it). Not Python, so
+# setuptools leaves it out unless named here; tests/test_packaging.py builds a
+# wheel and looks for it, and the publish job draws text from the installed one.
+# The skills served over MCP (0.36): every file of every skill directory.
+# tests/test_skills_ext.py builds a wheel and requires each one in it.
+fcpxml = ["fonts/*.bdf", "fonts/LICENSE-spleen.txt", "skills/*/*", "skills/*/*/*"]
+
+[tool.black]
+line-length = 100
+target-version = ['py310']
+
+[tool.ruff]
+line-length = 100
+exclude = ["docs/"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+testpaths = ["tests"]

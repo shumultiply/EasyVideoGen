@@ -162,7 +162,7 @@
                 :disabled="creating || opening"
                 :aria-pressed="unattended"
                 :aria-label="translate(unattended ? '关闭无人值守' : '开启无人值守')"
-                :title="unattended ? '无人值守已开启：自动采用推荐、自动确认常规生成与最终 Prompt，并追到最终成片；遇到必须人工确认或硬阻断时会以未完成结束。点击关闭' : '开启无人值守：自动完成常规选择、最终 Prompt 与导出，仍受条数上限、缺失素材、外部认证等硬阻断'"
+                :title="unattended ? '无人值守已开启：自动采用推荐、自动确认常规生成与最终 Prompt，并按你当前有效的要求自动推进；遇到必须人工确认或硬阻断时会停下。点击关闭' : '开启无人值守：在你当前有效的要求范围内自动完成常规选择与最终 Prompt，仍受条数上限、缺失素材、外部认证等硬阻断'"
                 @click="unattended = !unattended">
                 <icon-robot :size="15" aria-hidden="true" />
                 <span>{{ translate("无人值守") }}</span>
@@ -172,6 +172,7 @@
                 上传附件
               </el-button>
               <modelPopover v-model="selectedModel" v-model:reasoningEffort="reasoningEffort" media :disabled="creating || opening" triggerLabel="模型配置" />
+              <videoSettingsPopover v-model="videoSettings" :directory="workspaceDirectory" :unattended="unattended" :disabled="creating || opening" />
               <workspacePicker ref="promptWorkspacePicker" v-model="workspaceDirectory" :disabled="creating || opening" triggerLabel="工作区" />
               <el-button
                 class="send-btn"
@@ -238,7 +239,7 @@
             <div class="proj-ico"><icon-folder :size="18" aria-hidden="true" /></div>
             <div style="min-width: 0">
               <div class="proj-name">{{ project.name }}</div>
-              <div class="proj-path">{{ project.directory }}</div>
+              <div class="proj-path" :title="project.directory">{{ project.directory }}</div>
             </div>
           </div>
           <div class="proj-meta">
@@ -247,7 +248,7 @@
           <div class="proj-actions">
             <el-button text :icon="IconPackageExport" :loading="exportingDirectory === project.directory" :disabled="creating || opening || !!exportingDirectory" :aria-label="`导出项目 ${project.name}`" title="导出项目" @click.stop="exportProject(project)" />
             <el-button text :icon="IconEdit" :disabled="creating || opening || exportingDirectory === project.directory" :aria-label="`重命名项目 ${project.name}`" title="重命名" @click.stop="renameProject(project)" />
-            <el-button text type="danger" :icon="IconFolderMinus" :disabled="creating || opening || exportingDirectory === project.directory" :aria-label="`移除项目 ${project.name}`" title="从列表移除，不删除文件" @click.stop="workspaceStore.removeProject(project.directory)" />
+            <el-button text type="warning" :icon="IconFolderMinus" :disabled="creating || opening || exportingDirectory === project.directory" :aria-label="`移除项目 ${project.name}`" title="从列表移除，不删除文件" @click.stop="workspaceStore.removeProject(project.directory)" />
           </div>
         </article>
       </div>
@@ -267,7 +268,7 @@ import "@/assets/easyvideogen-ui.css";
 import { locale, translate } from "@easyvideogen/i18n/vue";
 import axios from "axios";
 import { storeToRefs } from "pinia";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { preloadWorkspace } from "@/router";
 import { ElMessage, ElMessageBox, ElCard as Card, ElInput as Input, type InputInstance } from "element-plus";
@@ -310,19 +311,25 @@ import flipLike from "@easyvideogen/assets/emoji/flip-like.png";
 import flipArrow from "@easyvideogen/assets/emoji/flip-arrow.png";
 import flipSprite from "@easyvideogen/assets/emoji/flip-sprite.png";
 import modelPopover from "@/components/modelPopover.vue";
+import videoSettingsPopover from "./videoSettingsPopover.vue";
 import attachmentList from "@/components/agent/attachmentList.vue";
 import { createPastedTextFile, readTextAttachment } from "@/components/agent/textAttachments";
 import type { AgentAttachment } from "@/components/agent/types";
 import logoUrl from "@easyvideogen/assets/logo.png";
 import { uiSettings, updateUiSettings } from "@/stores/settings";
-import { useWorkspaceStore, type Project } from "@/stores/workspace";
+import { pendingCanvasModeForSend, useWorkspaceStore, type Project } from "@/stores/workspace";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
 import saveFile from "@/lib/saveFile";
 import settings from "@/components/settings/index.vue";
 import workspacePicker from "./workspacePicker.vue";
 import emptyState from "./emptyState.vue";
+import { homeSectionInView } from "./homeReveal";
+import { DEFAULT_VIDEO_SETTINGS, normalizeVideoSettings, type VideoSettings } from "@easyvideogen/node-shared/videoSettings";
 
-const flipTags = [
+const flipTags: ReadonlyArray<{
+  x: string; y: string; r: string; front: string; back: string;
+  ghost?: boolean; tiny?: boolean; hide?: boolean;
+}> = [
   { x: "3%", y: "16%", r: "-7deg", front: "素材散落各处", back: "全都收进一处" },
   { x: "20%", y: "4%", r: "-6deg", front: "剧本反复修改", back: "改稿不再乱" },
   { x: "55%", y: "6%", r: "-3deg", front: "角色前后不一致", back: "角色永远在线" },
@@ -352,6 +359,8 @@ const starCluster = [
 
 const appVersion = import.meta.env.appVersion ?? "";
 const settingsVisible = ref(false);
+// ACT: 模型选择器里的“模型设置”复用首页已有设置对话框，不新增设置路由。
+provide("openSettings", () => { settingsVisible.value = true; });
 const themeMenuOpen = ref(false);
 const themeWrap = ref<HTMLElement>();
 const homeScroll = ref<HTMLElement>();
@@ -420,7 +429,6 @@ function scrollToProjects() {
 
 function setupPullCord() {
   const pull = hpPull.value;
-  const home = createSection.value;
   if (!pull) return;
 
   let startY = 0;
@@ -499,8 +507,8 @@ onMounted(() => {
   const home = createSection.value;
   if (home) {
     homeObserver = new IntersectionObserver((entries) => {
-      for (const entry of entries) homeInView.value = entry.isIntersecting && entry.intersectionRatio >= 0.18;
-    }, { threshold: [0, 0.18, 0.5] });
+      for (const entry of entries) homeInView.value = homeSectionInView(entry);
+    }, { root: homeScroll.value ?? null, threshold: [0, 0.18, 0.5, 1] });
     homeObserver.observe(home);
   }
 
@@ -526,6 +534,24 @@ watch([creating, opening], ([creating, opening]) => {
 const selectedModel = ref("");
 const reasoningEffort = ref("");
 const unattended = ref(false);
+const videoSettings = ref<VideoSettings>(normalizeVideoSettings(DEFAULT_VIDEO_SETTINGS));
+// ACT: 首页打开的旧工程也要保存当前视频设置；只有用户改过设置才写回，避免用默认值覆盖该工程原有设置。
+function videoSettingsKey(value: VideoSettings) {
+  return JSON.stringify(normalizeVideoSettings(value));
+}
+let homeVideoSettingsBaseline = videoSettingsKey(videoSettings.value);
+function storeHomeVideoSettings(directory: string) {
+  workspaceStore.setVideoSettings(directory, videoSettings.value);
+  homeVideoSettingsBaseline = videoSettingsKey(videoSettings.value);
+}
+function homeVideoSettingsChanged() {
+  return videoSettingsKey(videoSettings.value) !== homeVideoSettingsBaseline;
+}
+watch(workspaceDirectory, directory => {
+  const saved = projectList.value.find(item => item.directory === directory)?.videoSettings;
+  videoSettings.value = normalizeVideoSettings(saved ?? DEFAULT_VIDEO_SETTINGS);
+  homeVideoSettingsBaseline = videoSettingsKey(videoSettings.value);
+}, { immediate: true });
 const sortDescending = ref(true);
 const viewMode = ref<"grid" | "list">("grid");
 const sortedProjects = computed(() => [...projectList.value].sort((left, right) =>
@@ -547,7 +573,7 @@ function pasteAttachments(event: ClipboardEvent) {
   } catch (error) {
     event.preventDefault();
     event.stopImmediatePropagation();
-    ElMessage.error(error instanceof Error ? error.message : "添加附件失败，请重试");
+    ElMessage.warning(error instanceof Error ? error.message : "添加附件失败，请重试");
   }
 }
 
@@ -634,7 +660,7 @@ async function restoreAttachment(index: number) {
     promptInput.value?.focus();
     promptInput.value?.textarea?.setSelectionRange(prompt.value.length, prompt.value.length);
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "取回文本失败，请重试");
+    ElMessage.warning(error instanceof Error ? error.message : "取回文本失败，请重试");
   }
 }
 
@@ -656,10 +682,12 @@ async function openProject(project?: Project) {
       await workspaceStore.openProject(directory, project.directory);
     }
     workspaceStore.projectLoading = true;
+    // ACT: 打开已有工程时把当前首页视频设置随工程保存；未改动设置时保留该工程自己的值。
+    if (homeVideoSettingsChanged()) storeHomeVideoSettings(workspaceStore.project!.directory);
     await router.push("/workspace");
   } catch (err) {
     workspaceStore.projectLoading = false;
-    ElMessage.error(axios.isAxiosError<{ message?: string }>(err)
+    ElMessage.warning(axios.isAxiosError<{ message?: string }>(err)
       ? err.response?.data.message || "无法打开项目，请重试"
       : err instanceof Error ? err.message : "无法打开项目，请重试");
   } finally { opening.value = false; }
@@ -691,7 +719,7 @@ async function selectProjectArchive(event: Event) {
     await workspaceStore.addProject(data.data.directory, data.data.name);
     ElMessage.success(data.message || "项目已导入");
   } catch (error) {
-    ElMessage.error(axios.isAxiosError<{ message?: string }>(error)
+    ElMessage.warning(axios.isAxiosError<{ message?: string }>(error)
       ? error.response?.data?.message || "导入项目失败，请重试"
       : error instanceof Error ? error.message : "导入项目失败，请重试");
   } finally { opening.value = false; }
@@ -714,7 +742,7 @@ async function exportProject(project: Project) {
         ? await error.response.data.text().then(JSON.parse).catch(() => null) : error.response?.data;
       if (typeof data?.message === "string") message = data.message;
     }
-    ElMessage.error(message);
+    ElMessage.warning(message);
   } finally { exportingDirectory.value = ""; }
 }
 
@@ -741,17 +769,19 @@ async function createProject(fromPrompt = true) {
       if (!path) return;
     }
     workspaceStore.projectLoading = true;
-    const shouldSend = fromPrompt && (prompt.value.trim() || promptAttachments.value.length);
+    const shouldSend = fromPrompt && Boolean(prompt.value.trim() || promptAttachments.value.length);
     await workspaceStore.openProject(path);
-    workspaceStore.pendingCanvasMode = fromPrompt ? "new" : "";
+    if (shouldSend) storeHomeVideoSettings(workspaceStore.project!.directory);
+    workspaceStore.pendingCanvasMode = pendingCanvasModeForSend(shouldSend);
     if (shouldSend) {
-      workspaceStore.pendingAgentMessage = { directory: workspaceStore.project!.directory, prompt: prompt.value, attachments: [...promptAttachments.value], model: selectedModel.value, reasoningEffort: reasoningEffort.value, unattended: unattended.value };
+      workspaceStore.pendingAgentMessage = { directory: workspaceStore.project!.directory, prompt: prompt.value, attachments: [...promptAttachments.value], model: selectedModel.value, reasoningEffort: reasoningEffort.value, unattended: unattended.value, videoSettings: normalizeVideoSettings(videoSettings.value), submissionId: crypto.randomUUID() };
+      workspaceStore.pendingHomeBlocking = true;
     }
     await router.push("/workspace");
     if (router.currentRoute.value.path !== "/workspace") workspaceStore.projectLoading = false;
   } catch (err) {
     workspaceStore.projectLoading = false;
-    ElMessage.error(axios.isAxiosError<{ message?: string }>(err)
+    ElMessage.warning(axios.isAxiosError<{ message?: string }>(err)
       ? err.response?.data.message || "创建项目失败，请重试"
       : err instanceof Error ? err.message : "创建项目失败，请重试");
   } finally {

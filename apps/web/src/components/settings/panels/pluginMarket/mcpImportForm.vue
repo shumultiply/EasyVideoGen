@@ -37,7 +37,7 @@
         <el-text v-if="field.multiple" class="fieldHint" size="small" type="info">每行一个路径。</el-text>
       </el-form-item>
     </template>
-    <el-alert v-if="error" class="importError" :title="error" type="error" :closable="false" showIcon />
+    <el-alert v-if="error" class="importError" :title="error" type="warning" :closable="false" showIcon />
   </el-form>
 </template>
 

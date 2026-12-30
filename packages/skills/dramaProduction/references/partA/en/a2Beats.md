@@ -91,7 +91,7 @@ Start a new segment proactively if any of the following occurs, even if more can
 
 **Complete planning for all segments first, then deliver in batches.**
 
-For example, a 180s episode, with segment count calculated only according to the model's per-segment limit parsed in A0.2:
+For example, a 180s episode, with segment count calculated only according to the model's per-segment limit resolved in step 4 “Resolve the real model” of the workflow skill's main flow:
 - If the model's per-segment limit is 15s, the theoretical minimum is 12 segments. The actual count may become 13, 14, 15... segments because of dialogue density;
 - If the model's per-segment limit is 30s, the theoretical minimum is 6 segments. The actual count is still determined by dialogue and action density;
 - First fix the full segment IDs as G01, G02, G03...;

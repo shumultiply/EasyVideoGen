@@ -56,6 +56,7 @@ import { ElButton, ElMessage } from "element-plus";
 import { nodeSkeleton, nodeTools, useNode, useNodeVersions, z, type NodeHandle } from "@easyvideogen/nodes-scaffold/runtime";
 import mediaHistory from "@easyvideogen/node-shared/mediaHistory";
 import { uploadedResourceLabel } from "@easyvideogen/node-shared/resourceName";
+import { userFacingErrorMessage } from "@easyvideogen/node-shared/nodeErrorAdvice";
 import { useAudioTranscription } from "@easyvideogen/node-shared/useAudioTranscription";
 import audioPlayer from "./components/audioPlayer.vue";
 import audioActions from "./components/audioActions.vue";
@@ -68,7 +69,7 @@ defineOptions({
 const { node, nodeProps, outputs, nodeEvent, files, updateNodeInternals } = useNode({
   label: "音频",
 });
-const { entries, candidateEntry, applyVersion, acceptVersion } = useNodeVersions(outputs, "audio", "AUDIO");
+const { entries, candidateEntry, findDuplicateVersion, applyVersion, acceptVersion } = useNodeVersions(outputs, "audio", "AUDIO");
 const fileInput = ref<HTMLInputElement>();
 const history = ref<InstanceType<typeof mediaHistory>>();
 const uploading = ref(false);
@@ -144,9 +145,11 @@ nodeTools.register({
     }).optional(),
   }),
   execute({ url, mimeType, prompt, model, params, inputsHash, provenance, lineage }) {
+    const duplicate = findDuplicateVersion({ url, mimeType }, params);
+    if (duplicate) return { version: duplicate.version, prompt: duplicate.prompt, duplicate: true };
     const entry = applyVersion({ url, mimeType }, "generate", "active", { prompt, model, params, inputsHash, provenance });
     if (lineage) node.data.lineage = lineage;
-    return { version: entry.version, prompt: entry.prompt };
+    return { version: entry.version, prompt: entry.prompt, duplicate: entry.duplicate === true };
   },
 });
 
@@ -155,8 +158,8 @@ async function uploadAudio(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   if (!file || uploading.value || transcribing.value || actions.value?.processing) return;
-  if (!file.type.startsWith("audio/")) return void ElMessage.error("请选择音频文件");
-  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.error("音频不能为空且不能超过 100 MB");
+  if (!file.type.startsWith("audio/")) return void ElMessage.warning("请选择音频文件");
+  if (!file.size || file.size > 100 * 1024 * 1024) return void ElMessage.warning("音频不能为空且不能超过 100 MB");
   uploading.value = true;
   try {
     const url = await files.uploadFile(file);
@@ -172,8 +175,7 @@ async function uploadAudio(event: Event) {
 }
 
 function showError(error: unknown, fallback: string) {
-  const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
-  ElMessage.error(message || (error instanceof Error ? error.message : fallback));
+  ElMessage.warning(userFacingErrorMessage(error, fallback));
 }
 </script>
 

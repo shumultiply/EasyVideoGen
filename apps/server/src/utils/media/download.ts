@@ -59,8 +59,10 @@ export type DownloadPartOptions = {
   checkpointKey?: string;
   maxBytes: number;
   signal?: AbortSignal;
-  /** 供应商链接过期时换取新 URL；返回 null 表示无法刷新。 */
-  refreshUrl?: (status: number) => Promise<string | null>;
+  /** 仅限本次下载的供应商鉴权头；跨来源重定向时不会转发。 */
+  headers?: Record<string, string>;
+  /** 供应商链接过期时换取新 URL 与对应下载头；返回 null 表示无法刷新。 */
+  refreshAsset?: (status: number) => Promise<{ url: string; headers?: Record<string, string> } | null>;
 };
 
 export type DownloadPartResult = {
@@ -140,9 +142,8 @@ async function truncatePart(path: string) {
 
 type AttemptResult = { restart: true } | { restart: false; mimeType: string; bytes: number };
 
-// ACT: 产物 URL 出自供应商响应、供应商端点又可由用户配置影响，按不可信输入校验公网地址，
-// 防止借服务端下载探测本机/内网（SSRF）。已知上限：fetch 自动跟随重定向且不逐跳复验目标，
-// 校验与实际连接之间 DNS 也可能返回不同答案（rebinding）；彻底修复需固定已校验 IP 连接。
+// ACT: 产物 URL 出自供应商响应，按不可信输入逐跳校验公网地址，防止借服务端下载探测本机/内网（SSRF）。
+// 重定向手工跟随，跨来源时移除供应商鉴权头；已知上限是 DNS 解析与实际连接之间仍可能 rebinding。
 async function assertPublicMediaUrl(url: string, signal?: AbortSignal) {
   const parsed = remoteAddress(url);
   await resolvePublicAddresses(parsed.hostname.replace(/^\[|\]$/g, ""), signal);
@@ -155,12 +156,32 @@ async function attemptDownload(
   maxBytes: number,
   signal: AbortSignal | undefined,
   timeoutSignal: AbortSignal,
+  downloadHeaders?: Record<string, string>,
 ): Promise<AttemptResult> {
-  await assertPublicMediaUrl(url, signal);
   const attemptSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-  const headers: Record<string, string> = { "accept-encoding": "identity" };
+  const headers: Record<string, string> = { ...downloadHeaders, "accept-encoding": "identity" };
   if (offset > 0) headers.range = `bytes=${offset}-`;
-  const response = await fetch(url, { headers, signal: attemptSignal });
+  let currentUrl = url;
+  let currentHeaders = headers;
+  let response: Response | undefined;
+  for (let redirects = 0; redirects <= 5; redirects += 1) {
+    await assertPublicMediaUrl(currentUrl, signal);
+    response = await fetch(currentUrl, { headers: currentHeaders, signal: attemptSignal, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(response.status)) break;
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => {});
+    if (!location) throw new DownloadHttpError(response.status, t`下载重定向缺少目标地址`);
+    let next: URL;
+    try { next = new URL(location, currentUrl); }
+    catch { throw new DownloadHttpError(response.status, t`下载重定向地址无效`); }
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw new DownloadHttpError(response.status, t`下载重定向地址无效`);
+    if (next.origin !== new URL(currentUrl).origin) {
+      currentHeaders = Object.fromEntries(Object.entries(currentHeaders).filter(([name]) => !["authorization", "proxy-authorization", "cookie"].includes(name.toLowerCase())));
+    }
+    currentUrl = next.href;
+    response = undefined;
+  }
+  if (!response) throw new DownloadHttpError(310, t`下载重定向次数过多`);
   if (response.status === 401 || response.status === 403 || response.status === 410) {
     await response.body?.cancel().catch(() => {});
     throw new DownloadUrlExpiredError(response.status);
@@ -251,6 +272,7 @@ async function downloadPart(options: DownloadPartOptions): Promise<DownloadPartR
   prunePartFiles(options.partDirectory);
 
   let url = options.url;
+  let headers = options.headers;
   let attempts = 0;
   let refreshes = 0;
   let offset = await fileSize(partPath);
@@ -265,18 +287,19 @@ async function downloadPart(options: DownloadPartOptions): Promise<DownloadPartR
     try {
       // 每次尝试前重建目录：并发任务清理空 .parts 目录时不至于让后续续传因 ENOENT 失败。
       await mkdir(options.partDirectory, { recursive: true });
-      const result = await attemptDownload(url, partPath, offset, options.maxBytes, options.signal, timeoutSignal);
+      const result = await attemptDownload(url, partPath, offset, options.maxBytes, options.signal, timeoutSignal, headers);
       if (!result.restart) return { partPath, bytes: result.bytes, mimeType: result.mimeType, shared: false };
       offset = 0;
     } catch (error) {
       // 调用方取消不重试、不刷新，已写入的 .part 保留为下次断点。
       options.signal?.throwIfAborted();
       if (error instanceof DownloadUrlExpiredError) {
-        if (!options.refreshUrl || refreshes >= downloadMaxUrlRefreshes) throw error;
+        if (!options.refreshAsset || refreshes >= downloadMaxUrlRefreshes) throw error;
         refreshes++;
-        const refreshed = await options.refreshUrl(error.status);
+        const refreshed = await options.refreshAsset(error.status);
         if (!refreshed) throw error;
-        url = refreshed;
+        url = refreshed.url;
+        headers = refreshed.headers;
         offset = await fileSize(partPath);
         continue;
       }

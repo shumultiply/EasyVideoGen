@@ -140,8 +140,43 @@ export async function createApp({
   if (dataDirectory) {
     const { initializeMediaTasks } = await import("@/utils/media/tasks");
     initializeMediaTasks();
+    // ACT: 启动恢复既续查在途句柄，也按游标补扫未接回的终态回执（跨会话由服务端恢复端执行）。
+    const { recoverMediaTaskCompletions } = await import("@/agent/runtime/sessions");
+    void recoverMediaTaskCompletions().catch(error => console.warn("[媒体任务] 启动补扫失败：", error));
     const { initializeExportTasks } = await import("@/utils/media/exportTasks");
     initializeExportTasks();
+    // ACT: 启动枚举待恢复制作：对已知工作区只读列出可恢复/阻断记录并记日志（阻断项只告警、不改名），
+    // 不自动创建 run、不发新订单；真正恢复仍由 /api/agent 启动或 attach 走同一恢复入口竞争唯一执行权。
+    try {
+      const { listResumableProductions } = await import("@/agent/runtime/productionState");
+      const { candidateDirectories } = await import("@/workbench/registry");
+      const workspaceRoot = resolve(dataDirectory, "workspaces");
+      const workspaceNames = await readdir(workspaceRoot).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [] as string[];
+        throw error;
+      });
+      const directories = new Set([...candidateDirectories(), ...workspaceNames.map(name => resolve(workspaceRoot, name))]);
+      for (const directory of directories) {
+        const scan = await listResumableProductions(directory).catch(error => {
+          console.warn(`[制作恢复] 枚举工作区失败 ${directory}：`, error);
+          return undefined;
+        });
+        if (!scan) continue;
+        for (const item of scan.blocked) console.warn(`[制作恢复] ${directory} / ${item.sessionFile || "未知会话"} 阻断：${item.reason}`);
+        for (const entry of scan.entries) {
+          console.log(`[制作恢复] ${directory} / ${entry.sessionFile} 制作 ${entry.productionId}：状态 ${entry.rootState}，可运行步骤 ${entry.runnableSteps.length}，等执行端 ${entry.waitingExecutorSteps.length}，待对账 ${entry.reconcileSteps.length}${entry.stopped ? "，已停止自动恢复" : ""}`);
+        }
+      }
+      // ACT: 启动时对仍准许自动执行的未完制作创建新 run 并恢复步骤；扫描只负责枚举，
+      // 真正的执行权竞争、停止/偏好复核与订单对账都在恢复入口内完成。后台执行，不阻塞服务启动。
+      void (async () => {
+        const { resumeProductionsAtStartup } = await import("@/agent/runtime/startupResume");
+        await resumeProductionsAtStartup(directories);
+      })().catch(error => console.warn("[制作恢复] 启动自动续跑失败：", error));
+    } catch (error) {
+      // ACT: 启动摘要失败不能阻止服务启动。
+      console.warn("[制作恢复] 启动枚举待恢复制作失败：", error);
+    }
   }
   // ACT: 技能按内置目录递归内容指纹逐文件收敛：新增与内容漂移的内置文件随构建校正；覆盖差异文件前先把现有文件备份到数据目录 skillsMigrationBackup/<启动时间戳>，备份失败则不覆盖；目标侧独有的用户技能不动，上游移除的条目不清除。
   if (dataDirectory && skillsRoot) {
@@ -166,6 +201,24 @@ export async function createApp({
       return [type, new Set(names)];
     }),
   ));
+  // ACT: 卸旧装新后用户 data 里常残留不兼容第三方插件；启动时自动 .disabled，避免黄条刷屏且不删原文件。
+  // 同时确保内置文件扩展（如画布节点）不被误禁用。
+  {
+    const { setBuiltinPluginNames } = await import("@/utils/plugins/builtinRegistry");
+    const { quarantineBrokenPlugins } = await import("@/utils/plugins/quarantineBrokenPlugins");
+    const { ensureBuiltinExtensionsEnabled } = await import("@/utils/plugins/ensureBuiltinExtensions");
+    setBuiltinPluginNames({
+      tool: app.locals.builtinPlugins.tool as Set<string>,
+      node: app.locals.builtinPlugins.node as Set<string>,
+      ext: app.locals.builtinPlugins.ext as Set<string>,
+    });
+    const quarantined = await quarantineBrokenPlugins();
+    if (quarantined.tools.length || quarantined.nodes.length) {
+      console.warn(`[pluginQuarantine] tools=${quarantined.tools.join(",") || "-"} nodes=${quarantined.nodes.join(",") || "-"}`);
+    }
+    const restoredExts = await ensureBuiltinExtensionsEnabled();
+    if (restoredExts.length) console.warn(`[extEnsure] restored=${restoredExts.join(",")}`);
+  }
 
   if (getRuntimePlatform().development) {
     await buildRoute();
@@ -177,10 +230,21 @@ export async function createApp({
   // ACT: 全局跨站防线改用非标准请求头，不比对 Origin 与 Host：反代改写 Host 时原比对会误伤正常部署。
   // 浏览器跨站带自定义头必先 CORS 预检，本服务不返回 CORS 头，预检失败即拦截；两者皆空的脚本请求
   // 由自定义头缺失一并拒绝。放在 body 解析之前，跨站大包不会先被读进内存。
-  const { isAppRequest } = await import("@/utils/mcp/control");
+  // ACT: 不再对 GET / 与 /index.html 无条件注入管理凭证 cookie——任意可达客户端取一次页面即可拿到令牌。
+  // 独立 Server 的管理会话只能经 /api/settings/managementSession 在可信来源校验后签发；桌面模式保持原有自定义头校验。
+  const { isAppRequest, runWithMcpScope, assertManagementRequest } = await import("@/utils/mcp/control");
   app.use("/api", (request, _response, next) => {
     if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return next();
     if (!isAppRequest(request)) return next(Object.assign(new Error("只允许 EasyVideoGen 页面发起写请求"), { status: 403 }));
+    next();
+  });
+  // ACT: 节点/供应商/插件/设置的写操作属于管理操作，在全局“应用页面”守卫之上再要求管理凭证；
+  // GET 不拦（敏感读取各自在路由内校验）。路由内原有的 local/app 检查保留，作为额外限制。
+  // 错误交给统一错误处理，保留 403 状态与错误码，不在中间件里吞掉。
+  app.use(["/api/nodes", "/api/providers", "/api/plugins", "/api/settings", "/api/mcp/servers", "/api/desktop/plugins"], (request, _response, next) => {
+    if (!["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return next();
+    try { assertManagementRequest(request); }
+    catch (error) { return next(error); }
     next();
   });
   app.use("/a2a", express.json({ limit: "2mb" }));
@@ -198,7 +262,8 @@ export async function createApp({
     import("@/utils/mcp/resources"),
   ]);
   app.use("/mcp", createMcpRouter({ getTools: getMcpTools, authorize: authorizeMcp, resources: skillResources,
-    runInRequest: (request, operation) => runWithLocale(resolveRequestLocale(request.get("accept-language")), operation),
+    // ACT: MCP 请求上下文同时带 locale 与只读/管理 scope，工具列表按 scope 过滤。
+    runInRequest: (request, operation) => runWithLocale(resolveRequestLocale(request.get("accept-language")), () => runWithMcpScope(request, operation)),
     translate: translateMessage,
     translateError,
   }));
@@ -216,6 +281,14 @@ export async function createApp({
     const body = errorFromCause(err);
     response.status(body.code).json(body);
   });
+
+  // ACT: 本机浏览器原生宿主只在桌面/开发宿主启动一次；远程安装保持无宿主。关闭时撤销本进程租约并停止监听。
+  if (getRuntimePlatform().local) {
+    const { startLocalNativeHost, closeLocalNativeHost } = await import("@/utils/browser");
+    app.locals.localNativeHost = await startLocalNativeHost({ dataDirectory: process.env.EASYVIDEOGEN_DATA_DIR });
+    app.locals.closeLocalNativeHost = closeLocalNativeHost;
+    process.once("beforeExit", () => { void closeLocalNativeHost(); });
+  }
 
   return app;
 }

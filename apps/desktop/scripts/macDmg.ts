@@ -23,20 +23,6 @@ async function run(command: string[], input?: string, timeoutMs?: number) {
   if (await child.exited !== 0) throw new Error(`macOS 安装镜像制作失败：${command[0]} ${command[1]}`);
 }
 
-async function ensureDmgLayoutPython() {
-  const toolsDir = resolve(import.meta.dir, "../../../build/desktop/macTools");
-  const venvPython = join(toolsDir, "venv/bin/python");
-  mkdirSync(toolsDir, { recursive: true });
-  if (!existsSync(venvPython)) {
-    await run(["/usr/bin/python3", "-m", "venv", join(toolsDir, "venv")]);
-  }
-  const check = Bun.spawnSync([venvPython, "-c", "import ds_store, mac_alias"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-  if (check.exitCode !== 0) {
-    await run([join(toolsDir, "venv/bin/pip"), "install", "--disable-pip-version-check", "-q", "ds_store", "mac_alias"]);
-  }
-  return venvPython;
-}
-
 function getDmgDevice(imagePath: string) {
   const info = Bun.spawnSync(["/usr/bin/hdiutil", "info", "-plist"], {
     stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 30000,
@@ -118,9 +104,8 @@ async function createDmg(args: string[]) {
   if (!source || !output || formatIndex < 0 || volumeIndex < 0 || !volumeName || basename(volumeName) !== volumeName || [".", ".."].includes(volumeName)) {
     throw new Error("缺少或无效的 macOS 安装镜像参数。");
   }
-  // ACT: Finder 背景别名在按卷名挂载时更稳定；无布局时用 UUID 挂载点隔离并行构建。
-  const finderLayout = process.env.EASYVIDEOGEN_DMG_FINDER_LAYOUT === "1";
-  const mountPath = join("/Volumes", finderLayout ? volumeName : `${volumeName}-${crypto.randomUUID()}`);
+  // ACT: 保留 /Volumes 供 Finder 解析背景别名，用独立挂载路径隔离每次构建，卷名仍保持不变。
+  const mountPath = join("/Volumes", `${volumeName}-${crypto.randomUUID()}`);
   if (existsSync(mountPath)) throw new Error(`请先推出同名安装镜像再打包：${mountPath}`);
   const apps = readdirSync(source).filter(name => name.endsWith(".app"));
   if (apps.length !== 1) throw new Error("macOS 安装镜像必须包含且仅包含一个应用。");
@@ -129,57 +114,31 @@ async function createDmg(args: string[]) {
   if (!existsSync(join(source, "Applications"))) throw new Error("macOS 安装镜像缺少 Applications 快捷方式。");
 
   // ACT: 使用 macOS 自带 AppKit 绘制文字和箭头，不引入图片或 DMG 构建依赖。
-  // ACT: 固定 640×400 @72dpi PNG；设置背景时目录必须可见，点目录本身已对用户隐藏。
-  const backgroundImage = join(background, "install.png");
-  await run(["/usr/bin/osascript", "-l", "JavaScript", "-", backgroundImage], `
+  await run(["/usr/bin/osascript", "-l", "JavaScript", "-", join(background, "install.png")], `
 ObjC.import("AppKit");
 function run(args) {
-  const width = 640;
-  const height = 400;
-  const bitmap = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-    null, width, height, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
-  );
-  bitmap.size = $.NSMakeSize(width, height);
-  $.NSGraphicsContext.saveGraphicsState;
-  $.NSGraphicsContext.currentContext = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(bitmap);
-  $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.96, 0.96, 0.97, 1).set;
-  $.NSRectFill($.NSMakeRect(0, 0, width, height));
-  const brand = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.55, 0.08, 0.12, 1);
-  brand.set;
-  $.NSRectFill($.NSMakeRect(0, height - 4, width, 4));
-  function text(value, y, size, color, weight) {
+  const image = $.NSImage.alloc.initWithSize($.NSMakeSize(640, 400));
+  image.lockFocus;
+  $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 1, 1).set;
+  $.NSRectFill($.NSMakeRect(0, 0, 640, 400));
+  function text(value, y, size, color) {
     const style = $.NSMutableParagraphStyle.alloc.init;
     style.alignment = $.NSTextAlignmentCenter;
-    const font = weight === "bold"
-      ? $.NSFont.boldSystemFontOfSize(size)
-      : $.NSFont.systemFontOfSize(size);
-    $(value).drawInRectWithAttributes($.NSMakeRect(20, y, width - 40, size + 10), $({
-      NSFont: font,
+    $(value).drawInRectWithAttributes($.NSMakeRect(20, y, 600, size + 10), $({
+      NSFont: $.NSFont.systemFontOfSize(size),
       NSColor: color,
       NSParagraphStyle: style
     }));
   }
-  const dark = $.NSColor.colorWithCalibratedWhiteAlpha(0.12, 1);
-  const muted = $.NSColor.colorWithCalibratedWhiteAlpha(0.42, 1);
-  text("安装 EasyVideoGen", 332, 28, dark, "bold");
-  text("将左侧应用拖到右侧 Applications", 298, 15, muted);
-  // ACT: 在图标中间画实心箭头，避免依赖 emoji 字形在不同系统上的差异。
-  const arrowY = 188;
-  brand.set;
-  const shaft = $.NSBezierPath.bezierPath;
-  shaft.moveToPoint($.NSMakePoint(286, arrowY - 4));
-  shaft.lineToPoint($.NSMakePoint(346, arrowY - 4));
-  shaft.lineToPoint($.NSMakePoint(346, arrowY + 4));
-  shaft.lineToPoint($.NSMakePoint(286, arrowY + 4));
-  shaft.closePath;
-  shaft.fill;
-  const head = $.NSBezierPath.bezierPath;
-  head.moveToPoint($.NSMakePoint(342, arrowY - 14));
-  head.lineToPoint($.NSMakePoint(368, arrowY));
-  head.lineToPoint($.NSMakePoint(342, arrowY + 14));
-  head.closePath;
-  head.fill;
-  $.NSGraphicsContext.restoreGraphicsState;
+  const dark = $.NSColor.colorWithCalibratedWhiteAlpha(0.15, 1);
+  const muted = $.NSColor.colorWithCalibratedWhiteAlpha(0.4, 1);
+  text("安装 EasyVideoGen", 320, 28, dark);
+  text("将左侧应用拖到右侧 Applications 文件夹", 282, 17, muted);
+  text("→", 165, 56, $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.25, 0.45, 0.9, 1));
+  text("等待复制完成，再从“应用程序”打开 EasyVideoGen。", 64, 15, dark);
+  text("Drag EasyVideoGen to Applications to install.", 34, 13, muted);
+  image.unlockFocus;
+  const bitmap = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
   if (!bitmap.representationUsingTypeProperties($.NSPNGFileType, $({})).writeToFileAtomically(args[0], true)) {
     throw new Error("无法保存安装说明背景");
   }
@@ -194,23 +153,39 @@ function run(args) {
     createArgs[createArgs.length - 1] = imagePath;
     createArgs.splice(1, 0, "-fs", "HFS+");
     await run(["/usr/bin/hdiutil", ...createArgs]);
-    // ACT: 美化布局挂到卷名路径，便于生成相对卷的背景别名；无布局时用 UUID 挂载点隔离。
-    if (finderLayout) await run(["/usr/bin/hdiutil", "attach", imagePath, "-readwrite", "-nobrowse", "-noverify"]);
-    else await run(["/usr/bin/hdiutil", "attach", imagePath, "-readwrite", "-nobrowse", "-mountpoint", mountPath]);
-    // ACT: Finder AppleScript 背景别名在压缩后常失效；改用 ds_store + mac_alias 写入，不依赖图形会话。
+    await run(["/usr/bin/hdiutil", "attach", imagePath, "-readwrite", "-nobrowse", "-mountpoint", mountPath]);
+    // ACT: Finder 布局依赖图形会话，无头或自动化环境可能长时间不返回；默认只产出标准拖拽镜像，需要美化时显式开启。
+    const finderLayout = process.env.EASYVIDEOGEN_DMG_FINDER_LAYOUT === "1";
     if (finderLayout) {
-      const python = await ensureDmgLayoutPython();
-      // ACT: 打包时本文件会被 bundle 到 build/desktop/macTools/hdiutil，脚本仍留在 apps/desktop/scripts。
-      const layoutScript = [
-        resolve(import.meta.dir, "writeMacDmgLayout.py"),
-        resolve(import.meta.dir, "../../../apps/desktop/scripts/writeMacDmgLayout.py"),
-      ].find((path) => existsSync(path));
-      if (!layoutScript) throw new Error("找不到 writeMacDmgLayout.py。");
-      const sourceBackground = join(source, ".background/install.png");
-      await run([python, layoutScript, mountPath, apps[0]!, sourceBackground]);
-      if (!existsSync(join(mountPath, ".DS_Store")) || !existsSync(join(mountPath, ".background.png"))) {
-        throw new Error("安装引导布局写入失败。");
-      }
+      await run(["/usr/bin/osascript", "-", mountPath, apps[0]!], `
+on run args
+  set volumeFolder to POSIX file (item 1 of args) as alias
+  set appName to item 2 of args
+  tell application "Finder"
+    tell folder volumeFolder
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set bounds of container window to {200, 160, 840, 582}
+      set viewOptions to icon view options of container window
+      set arrangement of viewOptions to not arranged
+      set icon size of viewOptions to 96
+      set text size of viewOptions to 14
+      set background picture of viewOptions to file ".background:install.png"
+      set position of item appName to {170, 190}
+      set position of item "Applications" to {470, 190}
+      close
+      open
+      update without registering applications
+      delay 2
+      close
+      delay 1
+    end tell
+  end tell
+end run
+`, 30000);
+      if (!existsSync(join(mountPath, ".DS_Store"))) throw new Error("Finder 未保存 macOS 安装引导布局。");
     }
     await detachDmg(imagePath);
     await run(["/usr/bin/hdiutil", "convert", imagePath, "-format", args[formatIndex + 1]!, "-o", output, "-ov"]);

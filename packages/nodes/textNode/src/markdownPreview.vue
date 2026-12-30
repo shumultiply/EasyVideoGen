@@ -66,7 +66,7 @@ async function openLink(event: MouseEvent) {
 </script>
 
 <style lang="scss">
-.nodeMarkdownPreview .previewError { color: var(--el-color-danger); font-size: 12px; }
+.nodeMarkdownPreview .previewError { color: var(--el-color-warning); font-size: 12px; }
 .textNodeMarkdown {
   color: var(--el-text-color-primary);
   font-size: 14px;

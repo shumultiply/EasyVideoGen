@@ -19,7 +19,7 @@ const adapterRules: readonly AdapterRule[] = [
   {
     providerId: "minimaxVideo",
     model: /^MiniMax-H3(?:-Max)?$/i,
-    adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1, skill: "h3-prompt-writing" },
+    adapter: { protocol: "minimax.v2", prompt: "minimaxH3Base", revision: 1 },
   },
   {
     providerId: "minimaxVideo",

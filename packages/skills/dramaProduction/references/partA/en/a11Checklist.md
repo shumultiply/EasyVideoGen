@@ -21,12 +21,12 @@ A11 handles structural issues such as “whether it can be generated” and “w
 - [ ] For long narratives, is there a complete full-film segment table before delivery by Batch capacity?
 - [ ] Is the A4 character on-screen state planned along the timeline and consistent with the final body?
 - [ ] Has every adjacent generation segment been classified as “continuous relationship / local state relationship / no continuous relationship,” without forcing unrelated segments to inherit state?
-- [ ] Has the physical contract passed `shotPlanCheck`: hand occupancy/contact mutual exclusion, contact hands registered, prop-holder existence, beat-count budget, dialogue rate; no delivery before it passes? (This gate covers only within-beat structure and physics; it does not validate a cross-beat state machine or action-chain density inside one beat.)
+- [ ] Do hand/prop/contact references, hand occupancy/contact mutual exclusion, contact hands registered, prop-holder existence, dialogue rate, planned duration vs requested duration, and model reference/duration limits conform to the submission checks? The submission path enforces these structure and model limits. Beat count is only an optional experience hint: call `shotPlanCheck` explicitly to view hints; ordinary generation does not require calling it first.
 - [ ] Can the characters' world positions, relative relationships, poses, facing directions, and hand occupancy in all continuously related segments enter the next segment's initial state from the previous segment's end state without contradiction?
 - [ ] Have all key props completed a “holder / position / quantity / state / visibility” chain check, with no unexplained disappearance, duplication, handoff, restoration, or teleportation?
 - [ ] Are changed in-scene states of doors, windows, furniture, stains, liquid levels, damage, weather, and light sources reasonably inherited in relevant segments?
 - [ ] Has a generation stability precheck been performed to avoid placing high-risk human/hand/prop interactions, complex camera movement, occlusion, and multiple reference conflicts into one shot at the same time?
-- [ ] Have `providerId` / `modelId`, family, `mode`, `durationResolutionMap`, `ratios`, reference limits, and native audio capabilities been parsed and recorded according to A0.2?
+- [ ] Have `providerId` / `modelId`, family, `mode`, `durationResolutionMap`, `ratios`, reference limits, and native audio capabilities been parsed and recorded according to step 4 “Resolve the real model” of the workflow skill's main flow?
 - [ ] Does the template uniquely match family + mode (Seedance→A9.1/A9.2, MiniMax→A9.3, Wan→A9.4, others→A9.5)?
 - [ ] Are every segment's duration, resolution, and ratio within model-allowed values and consistent with the target node's actual configuration?
 - [ ] Does the number of reference materials stay within the mode limit (Seedance 2.0: image9/video3/audio3, Seedance 2.5: image30/video10/audio10, Wan 3.0: image10/video5/audio5)?
@@ -66,7 +66,7 @@ A11 handles structural issues such as “whether it can be generated” and “w
 - [ ] Are global constraints (no subtitles, no watermark, no BGM, etc., unless the user requests them) explicitly written; when several constraints cannot hold at once, is the protection priority stated?
 - [ ] Does every segment carry micro-motion, physical feedback, and material light response, without wax-figure over-smoothed descriptions? (A9.0 Realism density)
 - [ ] Are scene constants written in full only in the first-appearance segment or carried by reference / first frame; do later same-scene segments avoid verbatim copying of the whole scene paragraph? (A9.0 Cross-segment inheritance and de-duplication)
-- [ ] When text-to-image is unavailable, is the flow switched to serial segments + frame-capture anchors + first-frame chain, with frame-capture anchors registered in the visual anchor index? (A1.2 Case Two Supplement B)
+- [ ] When text-to-image is unavailable or an adjacent continuous segment must carry directly from the previous segment's frame, is the flow switched to serial segments + frame-capture anchors + first-frame chain, with frame-capture anchors registered in the visual anchor index? (A1.2 Case Two Supplement B)
 
 ### A11.2 Limited Correction Mechanism, Preventing Infinite Loops
 
@@ -88,7 +88,7 @@ Perform a one-way comparison without showing the internal ledger to the user:
 2. Confirm that every `E##` appears in a final generation segment and that the performer / object / dialogue / order have not changed;
 3. Reverse-scan all actions in the final Timeline that change world state. If no source `E##` can be found, remove the AI-added action;
 4. Cinematography, composition, shot size, focus, direct physical consequences of existing actions, and Foley may exist without an `E##`, but must not create new story facts;
-5. If removing an AI-added action raises the question of “where did this state come from,” handle it according to A0.1.4: directly treat the user-provided state as the initial state of that beat, without adding backstory;
+5. If removing an AI-added action raises the question of “where did this state come from,” directly treat the user-provided state as the initial state of that beat, without adding backstory;
 6. If the source text itself contains gaps or conflicts, preserve them and note them in the full-film overview. Do not create bridges on your own.
 
 **The audit goal is not to make the story smoother, but to confirm that the final prompt and the user's story are the same thing.**

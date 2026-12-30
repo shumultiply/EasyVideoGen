@@ -21,17 +21,19 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, provide, shallowReactive, shallowRef, ref, watch, type ComponentPublicInstance } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import type { CanvasContext } from "@easyvideogen/tool-canvas/runtime";
 import { waitForControlValue } from "@/lib/mcpControl";
 import { rememberCanvasRename } from "@/lib/agentControl";
 import canvasPanel from "./index.vue";
-import useWorkspaceFiles from "@/lib/workspaceFiles";
+import useWorkspaceFiles, { type WorkspaceWriteAuthority } from "@/lib/workspaceFiles";
+import { migrateCanvasReadRevisions, noteCanvasDocumentRevision, noteCanvasReadRevision, rememberCanvasWriteRevision, takeCanvasWriteRevision } from "./useCanvasTools";
 import { useWorkspaceStore } from "@/stores/workspace";
 import type { NodeDocumentState } from "@easyvideogen/nodes-scaffold/nodeDocument";
 import { copyCanvasFiles, findRemainingCanvas, readCanvasFiles, type DocumentNode, type DocumentNodeOptions } from "./canvasFiles";
 import { readCanvas } from "./canvasMigration";
 import { archiveCanvasTimelineEntries, moveCanvasTimelineEntries } from "../timeline/timelineProject";
+import type { MediaTaskRecoveryNodeState } from "@/lib/mediaTaskRecovery";
 
 const props = withDefaults(defineProps<{ active?: boolean; settingsVisible?: boolean; flushTimeline?: () => Promise<void> }>(), { active: true, settingsVisible: false });
 const selectedTool = defineModel<"move" | "hand">("selectedTool", { default: "move" });
@@ -40,6 +42,7 @@ const workspaceStore = useWorkspaceStore();
 const entries = shallowRef<{ key: string; fileName?: string }[]>([{ key: crypto.randomUUID() }]);
 const activeKey = ref(entries.value[0]!.key);
 const instances = shallowReactive(new Map<string, CanvasInstance>());
+const recoveryStateCache = new Map<string, { signature: string; state: { taskIds: string[]; nodes: MediaTaskRecoveryNodeState[] } }>();
 const activeInstance = computed(() => instances.get(activeKey.value));
 const canvasId = computed(() => activeInstance.value?.canvasId ?? "");
 const canvasReady = computed(() => activeInstance.value?.canvasReady ?? false);
@@ -74,20 +77,60 @@ function setInstance(key: string, value: Element | ComponentPublicInstance | nul
   else instances.delete(key);
 }
 
-// ACT: 画布文件改名/移动后同步所有 Agent 会话的固定绑定；失败只告警，不回滚已完成的文件改名。
-async function syncAgentCanvasRename(directory: string, previous: string, target: string) {
+type CanvasPathMapping = { from: string; to: string };
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// ACT: 预检只读；绑定同步写会话文件。二者都必须成功后才能更新本地缓存，失败由调用方整体回滚。
+// ACT: sessionFile 让预检和绑定同步都只排除调用方自己；Agent 正在改自己绑定的画布时仍持有会话锁。
+async function requestCanvasRename(directory: string, previous: string, target: string, precheck: boolean, authority?: WorkspaceWriteAuthority, rollback = false) {
+  const response = await fetch(`/api/agent/${precheck ? "canvasRenamePrecheck" : "canvasRename"}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+    body: JSON.stringify({ directory, previous, target, ...(authority?.sessionFile ? { sessionFile: authority.sessionFile, opId: authority.opId, executorGeneration: authority.executorGeneration, ...(rollback ? { rollback } : {}) } : {}) }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const result = await response.json().catch(() => null) as { code?: number; message?: string } | null;
+  if (!response.ok || result?.code !== 200) throw Object.assign(new Error(result?.message || (precheck ? "画布改名预检未通过" : "会话画布绑定同步失败")), { status: response.status });
+}
+
+// ACT: 文件改名后任一步失败都恢复原状：文件改回原名、时间轴条目迁回、已同步的会话绑定反向迁回；本地缓存与别名不动。
+async function rollbackCanvasRename(files: ReturnType<typeof useWorkspaceFiles>, directory: string, path: string, target: string, mappings: CanvasPathMapping[], timelineMoved: boolean, synced: CanvasPathMapping[], authority?: WorkspaceWriteAuthority) {
   try {
-    const response = await fetch("/api/agent/canvasRename", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
-      body: JSON.stringify({ directory, previous, target }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const result = await response.json().catch(() => null) as { code?: number; message?: string } | null;
-    if (!response.ok || result?.code !== 200) throw new Error(result?.message || "会话画布绑定同步失败");
+    await files.rename(target, path);
   } catch (error) {
-    ElMessage.warning(`画布已重命名，但 Agent 会话绑定同步失败：${error instanceof Error ? error.message : String(error)}。请重新打开相关会话或恢复画布路径。`);
+    console.error(`画布改名回滚失败（${path} → ${target}）：${errorMessage(error)}`);
+    ElMessage.warning(`画布已改名为「${target}」，但自动回滚失败；已保留现场，请刷新工作区后重试。`);
+    return false;
   }
+  // ACT: 回滚把磁盘路径迁回后，读版本登记键同步迁回；补偿写仍不带桥接身份。
+  for (const mapping of mappings) migrateCanvasReadRevisions(mapping.to, mapping.from);
+  if (timelineMoved) {
+    try { await moveCanvasTimelineEntries(files, mappings.map(mapping => ({ from: mapping.to, to: mapping.from }))); }
+    catch (error) { ElMessage.warning(`时间轴归属未能随回滚迁回：${errorMessage(error)}`); }
+  }
+  for (const mapping of synced) {
+    try { await requestCanvasRename(directory, mapping.to, mapping.from, false, authority, true); }
+    catch (error) { ElMessage.warning(`Agent 会话画布绑定未能随回滚迁回：${errorMessage(error)}`); }
+  }
+  return true;
+}
+
+// ACT: 服务端确认绑定已迁移后才更新本地画布、条目、别名和面板保存路径，避免 UI 先于持久绑定变化。
+function applyCanvasRename(path: string, target: string, affected: { id: string; name: string }[]) {
+  for (const canvas of affected) {
+    const previous = canvas.id;
+    const id = `${target}${previous.slice(path.length)}`;
+    Object.assign(canvas, { id, name: canvasName(id) });
+    rememberCanvasRename(previous, id, workspaceStore.project?.directory);
+    for (const panel of instances.values()) panel.syncCanvasPath(previous, id);
+  }
+  for (const entry of entries.value) {
+    if (entry.fileName && containsPath(path, entry.fileName)) entry.fileName = `${target}${entry.fileName.slice(path.length)}`;
+  }
+  canvases.value = [...canvases.value];
 }
 
 function canonicalCanvasPath(path: string) {
@@ -108,9 +151,12 @@ async function ensureCanvas(fileName: string, signal?: AbortSignal, activate = f
   if (!canvases.value.some(canvas => canvas.id === fileName)) {
     const directory = workspaceStore.project?.directory;
     if (!directory) throw new Error("请先选择工作目录");
-    const data = await useWorkspaceFiles(directory).readJson<unknown>(fileName);
+    // ACT: 读取快照同时取回字节 revision 并登记文档快照，读调用回执不再另读一次文件。
+    const snapshot = await useWorkspaceFiles(directory).readTextSnapshot(fileName);
     checkDirectory(directory);
     callSignal.throwIfAborted();
+    const data = JSON.parse(snapshot.text);
+    noteCanvasReadRevision(fileName, snapshot.revision);
     readCanvas(data);
     fileName = canonicalCanvasPath(fileName);
     if (!canvases.value.some(canvas => canvas.id === fileName)) canvases.value = [...canvases.value, { id: fileName, name: canvasName(fileName) }];
@@ -223,6 +269,61 @@ async function readDocumentNodes(directory: string, options: DocumentNodeOptions
   })));
 }
 
+/** 画布列表真实 revision 与已加载面板版本共同构成恢复状态缓存键；只有变化时才重读画布。 */
+function recoveryStateSignature() {
+  const listed = [...canvases.value].map(canvas => `${canvas.id}\u0000${(canvas as { revision?: string }).revision ?? ""}`).sort().join("\u0001");
+  const live = [...instances.values()].map(panel => `${panel.canvasId ?? ""}\u0000${panel.getRecoveryRevision?.() ?? ""}`).sort().join("\u0001");
+  return `${listed}\u0002${live}`;
+}
+
+/** 读取所有画布真实节点版本里的任务身份与节点类型，按画布+版本缓存，轮询时复用上次结果。 */
+async function readAppliedMediaTaskState(directory: string): Promise<{ taskIds: string[]; nodes: MediaTaskRecoveryNodeState[] }> {
+  const signature = `${directory}\u0000${recoveryStateSignature()}`;
+  const cached = recoveryStateCache.get(directory);
+  if (cached && cached.signature === signature) return cached.state;
+  const sources = await readDocumentCanvases(directory);
+  const ids = new Set<string>();
+  const nodes: MediaTaskRecoveryNodeState[] = [];
+  for (const source of sources.values()) {
+    for (const node of source.nodes) {
+      const data = (node as { data?: { versions?: unknown; outputs?: Record<string, { value?: { url?: unknown } }> } }).data;
+      const versions = data?.versions;
+      const paths: string[] = [];
+      const taskIds = new Set<string>();
+      let maxVersion = 0;
+      let activePath: string | undefined;
+      if (Array.isArray(versions)) {
+        for (const version of versions) {
+          if (!version || typeof version !== "object") continue;
+          const saved = version as { version?: unknown; state?: unknown; params?: Record<string, unknown>; media?: { url?: unknown } };
+          if (typeof saved.version === "number" && Number.isSafeInteger(saved.version)) maxVersion = Math.max(maxVersion, saved.version);
+          if (typeof saved.media?.url === "string" && saved.media.url) paths.push(saved.media.url);
+          if (saved.state === "active" && typeof saved.media?.url === "string" && saved.media.url) activePath = saved.media.url;
+          for (const key of ["taskId", "recoveryTaskId"] as const) {
+            if (typeof saved.params?.[key] === "string" && saved.params[key]) {
+              ids.add(saved.params[key] as string);
+              taskIds.add(saved.params[key] as string);
+            }
+          }
+        }
+      }
+      if (!activePath) {
+        activePath = Object.values(data?.outputs ?? {}).map(output => output?.value?.url).find((value): value is string => typeof value === "string" && Boolean(value));
+      }
+      if (typeof node.id === "string" && typeof node.type === "string") {
+        nodes.push({
+          nodeId: node.id, nodeType: node.type, canvasPath: source.path, paths,
+          taskIds: [...taskIds], maxVersion,
+          ...(activePath ? { outputPath: activePath } : {}),
+        });
+      }
+    }
+  }
+  const state = { taskIds: [...ids], nodes };
+  recoveryStateCache.set(directory, { signature, state });
+  return state;
+}
+
 function resolveCanvasContext(fileName: string): CanvasContext | undefined {
   fileName = canonicalCanvasPath(fileName);
   // ACT: 节点列表和节点脚本未加载完成时不返回半就绪上下文；调用方用 ensureCanvas 等待。
@@ -239,6 +340,31 @@ async function flushSave(action?: () => Promise<void>) {
   if (!action) {
     await Promise.all(panels.map(panel => panel.flushSave()));
     return;
+  }
+  // ACT: 桥写被拒绝/结果不明时，删除/改名/移动等文件动作先提示并受控重载被阻断画布；用户确认前不覆盖未核对内容。
+  const blocked = panels.filter(panel => panel.writeBlocked);
+  if (blocked.length) {
+    let confirmed = false;
+    try {
+      await ElMessageBox.confirm(
+        "有画布保存被服务端拒绝或结果不明，需要先重新载入核对；未核对的内存修改会被丢弃，重新载入后将继续本次文件操作。",
+        "先重新载入画布",
+        { type: "warning", confirmButtonText: "重新载入并继续", cancelButtonText: "取消", closeOnClickModal: false },
+      );
+      confirmed = true;
+    } catch {
+      confirmed = false;
+    }
+    if (!confirmed) throw new Error("画布保存被服务端拒绝，已取消本次文件操作；请先重新载入画布核对后再试");
+    for (const panel of blocked) {
+      let reloaded = false;
+      try {
+        reloaded = await panel.reloadBlockedFromDisk();
+      } catch (error) {
+        console.warn("[画布] 文件操作前重新载入被阻断画布失败", error);
+      }
+      if (!reloaded) throw new Error("画布重新载入核对未完成，本次文件操作已取消；请重新载入画布后再试");
+    }
   }
   // 重命名文件期间暂停所有实例自动保存，目标实例同步新路径后再恢复。
   const run = (index: number): Promise<void> => index < panels.length ? panels[index]!.flushSave(() => run(index + 1)) : action();
@@ -277,7 +403,7 @@ function checkNodeResources(path: string) {
   }
 }
 
-async function performFileAction(directory: string, action: "copy" | "rename" | "move" | "mkdir" | "delete", path: string, target?: string, nodeId?: string) {
+async function performFileAction(directory: string, action: "copy" | "rename" | "move" | "mkdir" | "delete", path: string, target?: string, nodeId?: string, authority?: WorkspaceWriteAuthority) {
   checkDirectory(directory);
   if (fileActionBusy) throw new Error("工作区文件正在操作，请稍后重试");
   path = relativePath(path);
@@ -339,29 +465,70 @@ async function performFileAction(directory: string, action: "copy" | "rename" | 
         checkDirectory(directory);
         if (copies.length) canvases.value = [...canvases.value, ...copies];
       } else if (action === "rename" || action === "move") {
-        await files.rename(path, target!);
+        // ACT: canvases 只含已加载画布；目录改名时必须从磁盘补全被移动目录下的全部画布，时间轴与绑定才不会漏同步。
+        // 无法解析的画布文件不算有效画布，跳过并告警，不能因此阻止整目录改名。
+        const stored = await readCanvasFiles(files, path, {
+          signal: lifetime.signal,
+          onError: (canvasPath, error) => console.warn(`[画布] 改名预检跳过无法读取的画布 ${canvasPath}`, error),
+        });
         checkDirectory(directory);
+        const mappings = [...new Set([...affected.map(canvas => canvas.id), ...stored.map(canvas => canvas.id)])]
+          .map(id => ({ from: id, to: `${target}${id.slice(path.length)}` }));
+        // ACT: 改文件前先只读预检（目标位置可用、无运行中会话占用绑定）；任一失败立即中止，磁盘与本地都不动。
+        // 目录改名时逐个 previous 查各自的绑定会话，target 传目录目标根路径，目标存在性只需校验这一次。
+        for (const mapping of mappings) {
+          try {
+            // ACT: Agent 改名时把调用方自己的会话文件带给预检，服务端据此排除“自己占用自己”的误拒绝。
+            await requestCanvasRename(directory, mapping.from, target!, true, authority);
+          } catch (error) {
+            ElMessage.warning(errorMessage(error));
+            throw error;
+          }
+        }
+        let renamed = false;
+        let timelineMoved = false;
+        const synced: CanvasPathMapping[] = [];
         try {
-          await moveCanvasTimelineEntries(files, affected.map(canvas => ({
-            from: canvas.id,
-            to: `${target}${canvas.id.slice(path.length)}`,
-          })));
+          // ACT: 桥接身份只透给真正的文件改名；预检/时间轴迁移/绑定同步/回滚都是领域编排或补偿动作，不带身份。
+          const revised = await files.renameSnapshot(path, target!, authority);
+          renamed = true;
+          // ACT: 路径键随改名迁移，读回执按新路径仍能取到同一份字节版本。
+          for (const mapping of mappings) migrateCanvasReadRevisions(mapping.from, mapping.to);
+          // ACT: 改名响应里的 revised 是本次写落点文件的版本；单文件改名时登记为文档版本供回执使用。
+          if (typeof revised === "string" && revised) {
+            rememberCanvasWriteRevision(authority?.opId, revised);
+            if (mappings.length === 1) noteCanvasDocumentRevision(mappings[0]!.to, revised);
+          }
+          checkDirectory(directory);
+          timelineMoved = await moveCanvasTimelineEntries(files, mappings);
+          for (const mapping of mappings) {
+            try {
+              await requestCanvasRename(directory, mapping.from, mapping.to, false, authority);
+              synced.push(mapping);
+            } catch (error) {
+              const status = (error as { status?: number })?.status;
+              if (!status || status >= 500) synced.push(mapping);
+              throw error;
+            }
+          }
         } catch (error) {
-          console.warn("[画布] 时间轴归属同步失败，旧条目保持未归属", error);
-          ElMessage.warning("画布已重命名，但时间轴归属同步失败；旧时间轴仍保留在 timeline/canvases.json，当前不会自动恢复，请先保留工作区文件。");
+          if (renamed) {
+            const rolledBack = await rollbackCanvasRename(files, directory, path, target!, mappings, timelineMoved, synced, authority);
+            if (rolledBack) {
+              // ACT: 改名已回滚，丢弃本次写 revision，回执不能据此宣称已执行。
+              takeCanvasWriteRevision(authority?.opId);
+              const message = `改名未完成，已回滚，请稍后重试（${errorMessage(error)}）`;
+              ElMessage.warning("改名未完成，已回滚，请稍后重试。");
+              throw new Error(message);
+            }
+            // ACT: 回滚失败时磁盘已是新路径，本地缓存必须跟着切到新路径，否则自动保存会在旧路径重新写出第二份画布。
+            applyCanvasRename(path, target!, affected);
+            console.error(`画布改名同步失败且无法回滚（${target}）：${errorMessage(error)}`);
+            ElMessage.warning(`画布已改名为「${target}」，但后续同步未完成且无法自动回滚；已保留现场，请刷新工作区后重试。`);
+          }
+          throw error;
         }
-        for (const canvas of affected) {
-          const previous = canvas.id;
-          const id = `${target}${previous.slice(path.length)}`;
-          Object.assign(canvas, { id, name: canvasName(id) });
-          rememberCanvasRename(previous, id);
-          await syncAgentCanvasRename(directory, previous, id);
-          for (const panel of instances.values()) panel.syncCanvasPath(previous, id);
-        }
-        for (const entry of entries.value) {
-          if (entry.fileName && containsPath(path, entry.fileName)) entry.fileName = `${target}${entry.fileName.slice(path.length)}`;
-        }
-        canvases.value = [...canvases.value];
+        applyCanvasRename(path, target!, affected);
       } else {
         for (const panel of deletingPanels) {
           await panel.prepareCanvasDelete();
@@ -405,7 +572,7 @@ function cancelSave() {
   for (const panel of instances.values()) panel.cancelSave();
 }
 
-defineExpose({ canvasId, canvasReady, canvasListReady, getCanvasContext, resolveCanvasContext, ensureCanvas, readDocumentNode, readDocumentNodes, focusDocumentNode, saveDocumentNode, mountDocumentNode, observeDocumentNode, resolveDocumentNodeFile, performFileAction, flushSave, cancelSave,
+defineExpose({ canvasId, canvasReady, canvasListReady, getCanvasContext, resolveCanvasContext, ensureCanvas, readDocumentNode, readDocumentNodes, readAppliedMediaTaskState, focusDocumentNode, saveDocumentNode, mountDocumentNode, observeDocumentNode, resolveDocumentNodeFile, performFileAction, flushSave, cancelSave,
   addNodeAtPointer: () => activeInstance.value?.addNodeAtPointer(),
   openNodeSearch: () => activeInstance.value?.openNodeSearch(),
   exportCanvasWorkflow: () => activeInstance.value?.exportCanvasWorkflow(),

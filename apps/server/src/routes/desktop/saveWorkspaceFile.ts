@@ -11,7 +11,7 @@ export default router.post("/", validateFields({
   directory: z.string().min(1).max(4096),
   path: z.string().min(1).max(4096),
 }), async (req, res) => {
-  const { path } = await u.workspaceFile.resolveWorkspaceFile(req, req.body.directory, req.body.path);
+  const { path } = await u.workspaceFile.resolveWorkspaceFile(req, req.body.directory, req.body.path, false, true);
   const saved = await u.desktop.getDesktopRuntime(req).saveWorkspaceFile(req.body.token, path);
   res.json(success({ saved }));
 });

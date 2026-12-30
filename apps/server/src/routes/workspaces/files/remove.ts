@@ -9,6 +9,8 @@ const router = Router();
 export default router.delete("/", validateFields({ directory: z.string().min(1).max(4096), path: z.string().max(4096), recursive: z.boolean().optional() }), async (req, res) => {
   const { directory, path } = await u.workspaceFile.resolveWorkspaceFile(req, req.body.directory, req.body.path);
   u.workspaceFile.protectWorkspaceRoot(directory, path);
+  // ACT: 删除目录可能连带 .agent 内部记录（含祖先目录），公开接口一律拒绝。
+  u.workspaceFile.assertPublicWorkspaceTree(directory, path);
   const release = u.workspaceFile.lockWorkspaceFiles([path]);
   try {
     await u.workspaceFile.removeWorkspaceFile(directory, path, req.body.recursive === true);

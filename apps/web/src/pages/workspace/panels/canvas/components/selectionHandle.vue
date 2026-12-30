@@ -153,7 +153,7 @@ defineExpose({ clear });
   }
 
   .invalid {
-    stroke: var(--el-color-danger);
+    stroke: var(--el-color-warning);
   }
 }
 

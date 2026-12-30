@@ -65,7 +65,7 @@
                 <el-input-tag v-model="row.resolution" placeholder="输入后按回车" :aria-label="`第 ${index + 1} 组分辨率`" />
                 <el-button
                   text
-                  type="danger"
+                  type="warning"
                   :icon="IconTrash"
                   :disabled="draft.durationResolutionMap.length === 1"
                   :aria-label="`删除第 ${index + 1} 组时长与分辨率`"
@@ -81,7 +81,7 @@
         </details>
       </el-form>
     </div>
-    <el-alert v-if="formError" class="formError" :title="formError" type="error" :closable="false" showIcon />
+    <el-alert v-if="formError" class="formError" :title="formError" type="warning" :closable="false" showIcon />
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
       <el-button type="primary" @click="confirmModel">确定</el-button>

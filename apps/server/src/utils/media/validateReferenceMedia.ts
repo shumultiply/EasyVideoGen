@@ -1,7 +1,9 @@
-import { open, stat, withFileAccess } from "@easyvideogen/file";
+import { open, stat } from "@easyvideogen/file";
 import { dialectCapabilities, dialectOfModel } from "@easyvideogen/node-shared/shot";
+import { validateVideoFrameRequest } from "@easyvideogen/node-shared/videoSettings";
 import type { MediaGenerationRequest, MediaReference } from "@easyvideogen/tools-scaffold/runtime";
-import { referenceLimits, resolveMediaRequestWithFallback } from "@/utils/media/generation";
+// ACT: 参考限额与请求回退解析都从 requestPolicy 叶模块取值，本文件不再导入 generation。
+import { referenceLimits, resolveMediaRequestWithFallback } from "@/utils/media/requestPolicy";
 import { detectMimeType } from "@/utils/media/priceReference";
 import { probeVideo } from "@/utils/media/probe";
 import { getMediaProvider } from "@/utils/media/provider";
@@ -22,6 +24,35 @@ export type ReferenceMediaValidation = {
 };
 
 const maxReferenceSize = 100 * 1024 * 1024;
+const capabilityIssueCodes = new Set([
+  "PARAM_DISABLED", "UNSUPPORTED_RATIO", "UNSUPPORTED_DURATION", "UNSUPPORTED_RESOLUTION",
+  "UNSUPPORTED_DURATION_RESOLUTION", "UNSUPPORTED_IMAGE_SIZE",
+]);
+// ACT: 模式/参数/引用结构问题（首尾帧与参考媒体组合、framePlan、{{ref N}} 与 referenceOrder 不匹配）
+// 根因在请求本身，不是参考素材文件不合格；否则会被引导去改图、换素材或重新做图。
+const requestIssueCodes = new Set([
+  "FRAME_REFERENCE_CONFLICT", "FRAME_PLAN_MISMATCH",
+  "reference_marker_missing", "reference_marker_unmapped", "reference_marker_unsupported",
+]);
+
+/**
+ * ACT: 校验失败按真实原因命名：能力/参数不受支持时不能统称“参考媒体不符合要求”，
+ * 否则模型不可用或参数契约会被引导去改图/改素材；参考媒体问题的具体文件、大小与上限原样保留在文案中。
+ */
+export function referenceMediaValidationMessage(issues: readonly ReferenceMediaIssue[]) {
+  const details = issues.map(issue => issue.message).join("；");
+  if (!issues.length) return "参考媒体不符合目标模型要求：";
+  const categories = new Set(issues.map(issue => capabilityIssueCodes.has(issue.code) ? "capability" : requestIssueCodes.has(issue.code) ? "request" : "reference"));
+  if (categories.size === 1) {
+    if (categories.has("capability")) return `当前模型能力不支持本次请求：${details}`;
+    if (categories.has("request")) return `本次请求的模式、参数或引用结构不符合要求：${details}`;
+    return `参考媒体不符合目标模型要求：${details}`;
+  }
+  // ACT: 只要混入真实参考文件问题就仍按“本次请求不符合目标模型要求”呈现，不掩盖文件缺失/过大/类型不符；
+  // 仅能力与请求结构混合时不提参考媒体。
+  if (categories.has("reference")) return `本次请求不符合目标模型要求：${details}`;
+  return `本次请求的模式、参数或引用结构不符合要求：${details}`;
+}
 
 // ACT: 与 generation.ts 的 mediaExtensions 对齐；预校验只接受最终能保存和回传的媒体格式。
 const supportedMimeTypes = new Set([
@@ -40,17 +71,17 @@ function validateReferenceMarkers(request: MediaGenerationRequest & { providerId
   if (!markers.length) return;
   const dialect = dialectOfModel(request.providerId, request.modelId, request.mode, request.adapter);
   if (!dialect || dialectCapabilities[dialect].referenceMarkers === "none") {
-    issues.push({ field: "prompt", code: "reference_marker_unsupported", message: `模型 ${request.providerId ?? "（未指定）"}/${request.modelId ?? "（未指定）"} 未登记支持 {{ref N}} 的正文方言，请直接用文字描述参考素材或更新适配文件` });
+    issues.push({ field: "prompt", code: "reference_marker_unsupported", message: `模型 ${request.providerId ?? "（未指定）"}/${request.modelId ?? "（未指定）"} 未登记支持 {{ref N}} 的正文方言；请改用文字描述参考素材、切换到支持引用标记的模型，或更新供应商适配文件` });
     return;
   }
   const order = request.referenceOrder;
   if (!order?.length) {
-    issues.push({ field: "referenceOrder", code: "reference_marker_missing", message: "提示词含 {{ref N}} 但没有 referenceOrder，请重新选择引用" });
+    issues.push({ field: "referenceOrder", code: "reference_marker_missing", message: "提示词含 {{ref N}} 引用标记但缺少 referenceOrder；请按素材顺序补齐 referenceOrder（第 N 个标记对应第 N 项），或去掉未使用的 {{ref N}} 标记" });
     return;
   }
   for (const [marker, number] of markers.map(match => [match[0], Number(match[1])] as const)) {
     if (!Number.isSafeInteger(number) || number < 1 || !order[number - 1]) {
-      issues.push({ field: "prompt", code: "reference_marker_unmapped", message: `引用标记 ${marker} 没有对应素材，请重新选择引用` });
+      issues.push({ field: "prompt", code: "reference_marker_unmapped", message: `引用标记 ${marker} 在 referenceOrder 中没有对应素材（当前 referenceOrder 共 ${order.length} 项）；请补齐对应素材与引用顺序，或去掉该引用标记` });
     }
   }
 }
@@ -83,7 +114,7 @@ async function validateFile(cwd: string, reference: MediaReference, expectedType
   if (info.size > maxReferenceSize) {
     return [{
       code: "REFERENCE_FILE_TOO_LARGE", field, limit: "100 MB", actual: `${(info.size / 1024 / 1024).toFixed(1)} MB`,
-      message: `参考文件 ${reference.path} 超过 100 MB，请压缩后重试`,
+      message: `参考文件 ${reference.path} 为 ${(info.size / 1024 / 1024).toFixed(1)} MB，超过 100 MB 上限，请压缩或缩小后重试`,
     }];
   }
   const mimeType = detectMimeType(await readHeader(path), reference.mimeType);
@@ -144,6 +175,10 @@ export async function validateReferenceMedia(cwd: string | undefined, mediaType:
   const capability = resolveCapabilityPolicy(model, mediaType, resolved);
   const normalized = capability.request;
   const issues = [...capability.issues];
+  if (mediaType === "video") {
+    try { validateVideoFrameRequest(normalized); }
+    catch (error) { issues.push({ field: "framePlan", code: "FRAME_PLAN_MISMATCH", message: error instanceof Error ? error.message : String(error) }); }
+  }
   // ACT: 图片 mode 无法表达张数时使用模型显式声明的 referenceLimits；视频仍优先由 mode 派生。
   const limits = referenceLimits(model.mode) ?? model.referenceLimits;
   const groups = [
@@ -165,7 +200,7 @@ export async function validateReferenceMedia(cwd: string | undefined, mediaType:
   if (hasFrames && referenceCount > 0) {
     issues.push({
       code: "FRAME_REFERENCE_CONFLICT", field: "images",
-      message: "首尾帧与参考媒体不能同时使用，请只保留其中一种",
+      message: "首尾帧（firstFrame/lastFrame）与参考媒体（images/videos/audios）不能同时使用；请按本次生成模式只保留首尾帧或只保留参考媒体其中一种，调整请求参数组合即可，不需要更换素材文件",
     });
   }
 

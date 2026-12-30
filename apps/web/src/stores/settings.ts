@@ -165,26 +165,13 @@ export async function loadSettings() {
   settingsReady = true;
 }
 
-// 乐观锁冲突后重新拉取最新设置；applyingSettings 包裹避免触发自动保存回写。
-async function refreshSettingsAfterConflict() {
-  const loaded = await fetchSettings();
-  applyingSettings = true;
-  try {
-    settings.value = loaded.settings;
-    settingsRevision = loaded.revision;
-    savedSnapshot = JSON.stringify(loaded.settings);
-  } finally {
-    applyingSettings = false;
-  }
-}
-
 export function saveSettings(update?: (current: Record<string, unknown>) => Record<string, unknown> | undefined) {
   // ACT: 队列内读取最新配置再计算变更，确认成功后发布；仅协调当前页面的保存。
   const saving = saveQueue.then(async () => {
     const patch = update?.(settings.value);
     if (update && !patch) return false;
     const requestedNodeMenu = JSON.stringify(((patch?.general ?? settings.value.general) as { nodeMenu?: unknown } | undefined)?.nodeMenu);
-    let data: { code: number; data: { customProviders?: CustomProvider[]; mediaProvider?: { id: string }; modelRefreshErrors?: string[]; mediaModelsRefreshed?: string[]; nodeMenu?: StoredNodeMenuItem[] | null; aiModels?: ResolvedAiModel[]; revision?: number } | null };
+    let data: { code: number; data: { customProviders?: CustomProvider[]; mediaProvider?: { id: string }; modelRefreshErrors?: string[]; mediaModelsRefreshed?: string[]; nodeMenu?: StoredNodeMenuItem[] | null; aiModels?: ResolvedAiModel[]; revision?: number } | null } | undefined;
     let payload = { ...settings.value, ...patch };
     let revision = settingsRevision;
     let conflictNoted = false;
@@ -268,6 +255,6 @@ watch(settings, () => {
   if (!settingsReady || applyingSettings) return;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
-    void saveSettings().catch(() => { ElMessage.error("设置保存失败，请稍后重试"); });
+    void saveSettings().catch(error => { console.warn("设置自动保存失败", error); });
   }, 500);
 }, { deep: true, flush: "sync" });

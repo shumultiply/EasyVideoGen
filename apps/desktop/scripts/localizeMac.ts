@@ -2,6 +2,18 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { file } from "@easyvideogen/file/bun";
 import { join } from "node:path";
 
+// ACT: 未配置证书时，整包没有有效签名会被系统判成“已损坏”，连“仍要打开”都不给；
+// 补一个 ad-hoc 签名（无需开发者账号）后系统改判“无法验证开发者”，用户才能从隐私与安全性里放行。
+// postWrap 拿到的是最终分发外壳，之后只剩 dmg 打包；内层应用由外壳解压且不带隔离属性，签这一个 .app 即可。
+function signDistributionBundle(bundlePath: string) {
+  if (process.env.ELECTROBUN_DEVELOPER_ID) return;
+  const signing = Bun.spawnSync(["codesign", "--force", "--deep", "--sign", "-", bundlePath], { stdout: "inherit", stderr: "inherit" });
+  if (signing.exitCode !== 0) throw new Error(`macOS ad-hoc 签名失败：${bundlePath}`);
+  const verifying = Bun.spawnSync(["codesign", "--verify", "--deep", "--strict", bundlePath], { stdout: "inherit", stderr: "inherit" });
+  if (verifying.exitCode !== 0) throw new Error(`macOS ad-hoc 签名校验失败：${bundlePath}`);
+  console.log(`已完成 macOS ad-hoc 签名：${bundlePath}`);
+}
+
 if (process.env.ELECTROBUN_OS === "macos") {
   const buildDir = process.env.ELECTROBUN_BUILD_DIR;
   if (!buildDir) throw new Error("缺少 ELECTROBUN_BUILD_DIR，无法设置 macOS 应用语言。");
@@ -60,4 +72,6 @@ if (process.env.ELECTROBUN_OS === "macos") {
   writeFileSync(join(resourceDir, "InfoPlist.strings"),
     `CFBundleName = ${JSON.stringify(bundleName)};\nCFBundleDisplayName = ${JSON.stringify(bundleName)};\n`);
   console.log(`已设置 macOS 简体中文本地化：${bundlePath}`);
+  // ACT: 只在 postWrap 签名；postBuild 的包随后还会写入 version.json/build.json，签了也会被作废。
+  if (process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH) signDistributionBundle(bundlePath);
 }

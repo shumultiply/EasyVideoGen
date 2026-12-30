@@ -1,10 +1,10 @@
 <template>
   <div class="nodeErrorContent">
     <div class="issueTitle">{{ issueTitle }}</div>
-    <div class="issueHint">可以稍后重试；如需排查，请展开下方诊断详情。</div>
-    <details class="technicalDetails">
-      <summary>诊断详情</summary>
-      <div class="errorDetail" tabindex="0">{{ message }}</div>
+    <div class="issueHint issueHintPrimary" tabindex="0">{{ issueHint }}</div>
+    <details v-if="hasTechnicalDetail" class="technicalDetails">
+      <summary>技术详情</summary>
+      <div class="errorDetail" tabindex="0">{{ technicalDetail }}</div>
     </details>
     <div v-if="!explanation || explaining" class="explainControls">
       <template v-if="models.length">
@@ -21,7 +21,7 @@
     </div>
     <div v-if="explanation || explanationError" class="explanation" aria-live="polite">
       <div class="errorLabel">{{ explanationError ? "AI 解释暂时不可用" : "AI 解释" }}</div>
-      <div v-if="explanationError" class="explanationText">可以稍后重试，或先查看上方诊断详情。</div>
+      <div v-if="explanationError" class="explanationText">解释服务暂时不可用，可重试。</div>
       <div v-else class="explanationText" tabindex="0">{{ explanation }}</div>
       <details v-if="explanationError" class="technicalDetails">
         <summary>诊断详情</summary>
@@ -38,7 +38,7 @@ import { ElButton, ElNotification, ElSelect, ElOption, ElOptionGroup } from "ele
 import { useNodeAi, type NodeAiModel } from "@easyvideogen/nodes-scaffold/nodeAi";
 import { groupNodeModels } from "../groupNodeModels";
 
-const props = defineProps<{ message: string; context: string; signal: AbortSignal }>();
+const props = defineProps<{ message: string; context: string; signal: AbortSignal; hint?: string; retryable?: boolean }>();
 const ai = useNodeAi();
 const explaining = ref(false);
 const explanation = ref("");
@@ -48,6 +48,11 @@ const models = ref<NodeAiModel[]>([]);
 const modelValue = ref("");
 // ACT: 通知标题可能带「失败」后缀；这里只保留操作对象，统一呈现为中性的「需要注意」。
 const issueTitle = computed(() => `${(props.context || "节点操作").replace(/失败$/, "").trim() || "节点操作"}需要注意`);
+const issueHint = computed(() => props.hint?.trim()
+  || (props.retryable === false ? "该错误原样重试不会成功，请先按提示修正问题。" : "可以稍后重试；如需排查，请展开下方诊断详情。"));
+// ACT: 主视图只写清「发生了什么 + 下一步」；原始异常与诊断信息折叠进技术详情。
+const technicalDetail = computed(() => props.message.trim());
+const hasTechnicalDetail = computed(() => Boolean(technicalDetail.value) && technicalDetail.value !== issueHint.value);
 const selectedModel = computed(() => models.value.find(item => JSON.stringify([item.providerId, item.modelId]) === modelValue.value));
 const modelGroups = computed(() => groupNodeModels(models.value));
 
@@ -126,6 +131,11 @@ async function explainError() {
       color: var(--el-text-color-secondary);
       font-size: 12px;
       line-height: 1.6;
+
+      &.issueHintPrimary {
+        color: var(--el-text-color-primary);
+        font-size: 13px;
+      }
     }
 
     .errorLabel {

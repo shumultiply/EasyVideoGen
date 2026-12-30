@@ -6,6 +6,8 @@ import { z } from "zod";
 import { mcpServerSchema } from "@easyvideogen/mcp/client";
 import type { McpServerConfig } from "@easyvideogen/mcp/client";
 import conf from "@/utils/conf";
+// ACT: 包目录边界与删除集中在 bundleFiles，servers 与 dxt 不再互相静态导入。
+import { bundleRoot, removeBundleDirectory, removeMcpBundle } from "@/utils/mcp/bundleFiles";
 import { decodeText, skillPath, skillZip } from "@/utils/plugins/install";
 import { saveImportedMcpServers } from "@/utils/mcp/servers";
 import { isWithin } from "@/utils/workspace/files";
@@ -172,32 +174,7 @@ function userVariables(options: ReturnType<typeof readDxt>["userConfig"], values
   }));
 }
 
-async function bundleRoot(create = false) {
-  const root = resolve(dirname(conf.path), "mcpBundles");
-  if (create) await mkdir(root, { recursive: true, mode: 0o700 });
-  const info = await lstat(root).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT" && !create) return null;
-    throw error;
-  });
-  if (!info) return;
-  if (!info.isDirectory() || info.isSymbolicLink() || relative(root, await realpath(root)) !== "") invalid("MCP 包目录不能包含符号链接或重定向路径", 403);
-  return root;
-}
 
-async function removeBundleDirectory(bundleId: string) {
-  if (!z.uuid().safeParse(bundleId).success) invalid("MCP 包目录标识无效", 403);
-  const root = await bundleRoot();
-  if (!root) return;
-  const target = resolve(root, bundleId);
-  if (!isWithin(root, target) || dirname(target) !== root) invalid("MCP 包目录越界", 403);
-  const info = await lstat(target).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (!info) return;
-  if (!info.isDirectory() || info.isSymbolicLink() || relative(target, await realpath(target)) !== "") invalid("MCP 包目录不能包含符号链接或重定向路径", 403);
-  await rm(target, { recursive: true, force: false });
-}
 
 export async function importDxt(fileName: string, content: string, userConfig: Record<string, UserValue>) {
   const { manifest, files, fileModes, userConfig: options } = readDxt(fileName, content);
@@ -230,12 +207,3 @@ export async function importDxt(fileName: string, content: string, userConfig: R
   }
 }
 
-export async function removeMcpBundle(id: string) {
-  const bundleId = conf.get("mcpBundles", {})[id];
-  if (!bundleId) return;
-  await removeBundleDirectory(bundleId);
-  const bundles = conf.get("mcpBundles", {});
-  if (bundles[id] !== bundleId) return;
-  delete bundles[id];
-  conf.set("mcpBundles", bundles);
-}

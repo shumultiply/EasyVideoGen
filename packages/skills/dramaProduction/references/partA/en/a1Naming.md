@@ -27,8 +27,8 @@ The user uses named labels in their own pipeline, such as `@HERO1V2`, `@林直�
 - **Reference them exactly as provided**, including `@` / `#` / any symbols
 - These labels are **identity reference handles for characters, scenes, and props**,
   corresponding to real reference images or an established asset library
-- **What is prohibited: using the last frame image from the previous segment as a blocking reference**.
-  Blocking must always be rebuilt in text using absolute coordinates, see A5
+- **What is prohibited: using the last frame image from the previous segment as a reference image or blocking reference**.
+  Only when the system-default video workflow allows continuation (see A1.2 Case Two Supplement B) and the target mode supports a first frame may the last frame serve as the next segment's first frame (`singleImage` / `startEndRequired`), never as an entry in the reference array. Blocking must always be rebuilt in text using absolute coordinates, see A5
 
 **Case Two · The user does not have a label library**
 - Asset names **do not use @**, use Chinese names only
@@ -39,18 +39,18 @@ The user uses named labels in their own pipeline, such as `@HERO1V2`, `@林直�
 **Case Two Supplement · When there is no reference library but identity must be locked, for models that support reference mode**
 
 When the selected model's mode supports reference images or reference mode, for example Seedance 2.5's `imageReference` or Wan 3.0's `imageReference:10`, and the user has neither a label library nor reference images, but this segment requires locking the identity of a character / scene / prop:
-- It is permitted to first generate reference images using the EasyVideoGen asset method, character four-view reference board / scene key view / prop 2×2 board, then proceed to A1.2.1 and the `Reference binding` in the corresponding A9 template;
+- It is permitted to first generate reference images using the EasyVideoGen asset method, a single front-facing full-body character image / scene key view / prop 2×2 board, then proceed to A1.2.1 and the `Reference binding` in the corresponding A9 template;
 - Generated reference images only lock dimensions that are user-specified or can be clearly determined: character face / hairstyle / perceived age / body type / clothing, scene structure and materials, prop primary color / form / opening and closing structure;
 - Reference images must not overreach to control blocking, lighting, camera, or additional plot, consistent with the reference image character classification and conflict handling in A1.2.1;
-- A0.1 story fidelity must still be followed: all generated appearances are considered “design proposals” and must not be presented as original-text facts; they must not add plot events, prop origins, character relationships, or world rules; characters / props / text appearing in a reference image but not mentioned in the original text must not be automatically introduced into the story.
+- Story fidelity must still be followed: all generated appearances are considered “design proposals” and must not be presented as original-text facts; they must not add plot events, prop origins, character relationships, or world rules; characters / props / text appearing in a reference image but not mentioned in the original text must not be automatically introduced into the story.
 
-**Case Two Supplement B · When text-to-image is unavailable: frame-capture anchor consistency chain**
+**Case Two Supplement B · When there is no text-to-image capability or strong cross-segment continuity is needed: frame-capture anchor consistency chain**
 
-When text-to-image capability is unavailable or keeps failing (provider not configured, key expired, quota exhausted), while video generation can still proceed and the task requires cross-segment character / scene consistency, do not degrade into independent parallel generation per segment; switch to the following consistency chain:
+When text-to-image capability is unavailable or keeps failing (provider not configured, key expired, quota exhausted), or when the system-default video workflow finds that an adjacent continuous, already-adopted segment needs to carry directly into the next segment's frame, while video generation can still proceed and the task requires cross-segment character / scene consistency, switch to the following consistency chain; adjacent continuous segments whose previous segment is adopted take the first-frame chain first:
 - **Serial segments**: submit in story order; segments with spatiotemporal dependencies on the same character / scene must not be submitted in parallel, so later segments can receive the real results of earlier ones.
 - **Frame-capture anchors**: each time a new character, new scene, or key prop first appears and is adopted in segment N, immediately extract frames from that adopted segment (ffmpeg frame extraction or the existing frame-capture capability) to build visual anchors: for a character take at least one clear frontal close-up and one full-body frame, adding side / back frames when possible; for a scene take one wide establishing frame and one medium frame; for a prop take one clear close-up frame. Motion-blurred, occluded, or deformed frames cannot serve as anchors; if extraction fails, retry at another timestamp, and if it still fails record “this asset has no visual anchor” in the ledger; failed or broken frames must not become the master version.
 - **Anchor registration and binding**: frame-capture anchors are registered in the visual anchor index with the same status as generated reference images; later segments involving the same asset must bind them per A1.2.1 whenever the mode supports it, and must not re-describe the appearance from memory in text.
-- **First-frame chain**: for adjacent continuously-related segments, default to using the previous segment's real last frame as the next segment's first frame (`singleImage` / `startEndRequired`); the next segment's body follows I2V density and writes only the changes — this one rule solves both cross-segment drift and prompts repeatedly describing the same scene.
+- **First-frame chain**: only when the system-default video workflow allows continuation (adjacent and continuous, previous segment adopted, same scene and continuous time/space with no scene change / time jump / hard cut, and the connection is genuinely needed) and the target mode supports a first frame, use the previous segment's real last frame as the next segment's first frame (`singleImage` / `startEndRequired`); that last frame serves only as this segment's first frame, never enters the reference array, and is never a blocking reference (see the prohibition in A1.2). The next segment's body follows I2V density and writes only the changes — this one rule solves both cross-segment drift and prompts repeatedly describing the same scene.
 - **Capability-gap note**: when the target model's mode supports neither reference images nor first frame (e.g. `wan2.7-t2v`), write the anchor's visual features into the body as immutable locks, and note the consistency risk and unverified items in the delivery notes.
 
 ---
@@ -76,7 +76,7 @@ When the target model descriptor's mode includes reference mode, in array form s
 - When the user explicitly says “仅位置参考 / 仅服装参考 / 仅产品参考”, retain this “only” usage restriction in the concise identification, for example “仅站位参考”, “仅服装参考”.
 
 **Conflict handling:**
-- When the user's textual specification conflicts with a reference image, handle it according to the fact-source priority in A0.1.1; the user's latest explicit textual modification takes priority.
+- When the user's textual specification conflicts with a reference image, the user's latest explicit textual modification takes priority.
 - When multiple reference images conflict with one another, do not merge them into a new specification. Use them separately according to their explicitly stated purposes.
 - Additional characters, props, text, or decorations in a reference image that the user has not mentioned must not be automatically introduced into the story.
 

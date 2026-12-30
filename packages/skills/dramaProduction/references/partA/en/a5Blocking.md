@@ -1,6 +1,6 @@
 ## A5. Blocking: World Coordinates + Frame Coordinates (Two Layers · Self-Contained)
 
-**Core premise: When generating each segment, the model cannot see any visuals from the previous segment and does not rely on the previous segment's last-frame reference.**
+**Core premise: Except for the validated “previous segment's last frame → this segment's first frame” continuation, when generating each segment the model cannot see any visuals from the previous segment and does not rely on the previous segment's last-frame reference; during continuation, the model sees only that one static image of the previous segment's final frame through this segment's `firstFrame`.**
 
 ### A5.1 Five Blocks of Information That Every Segment Must Be Self-Contained With
 

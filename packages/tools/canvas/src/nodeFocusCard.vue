@@ -1,28 +1,18 @@
 <template>
-  <div v-if="nodes.length" class="nodeFocusCard" @keydown.stop @keyup.stop>
+  <div v-if="nodes.length" class="nodeFocusCard" role="note" aria-label="涉及的节点">
     <div class="nodeFocusChips">
-      <button
-        v-for="item in nodes"
-        :key="item.nodeId"
-        type="button"
-        class="nodeFocusChip"
-        :title="`聚焦节点：${item.label}`"
-        :aria-label="`聚焦节点：${item.label}`"
-        @click="focusNode(item.nodeId)">
-        <icon-focus2 :size="14" aria-hidden="true" />
+      <span v-for="item in nodes" :key="item.nodeId" class="nodeFocusChip" :title="item.label">
+        <icon-focus2 :size="12" aria-hidden="true" />
         <span class="nodeFocusName">{{ item.label }}</span>
-      </button>
+      </span>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick } from "vue";
-import { ElMessage } from "element-plus";
-import "element-plus/es/components/base/style/css";
-import "element-plus/es/components/message/style/css";
+import { computed } from "vue";
 import { IconFocus2 } from "@tabler/icons-vue";
-import type { ToolCall, CanvasContext } from "@easyvideogen/tools-scaffold/runtime";
+import type { ToolCall } from "@easyvideogen/tools-scaffold/runtime";
 
 const props = defineProps<{ tool: ToolCall; directory?: string }>();
 
@@ -39,7 +29,8 @@ function toSummary(node: unknown): NodeSummary | undefined {
   return { nodeId: id, label: typeof data?.label === "string" && data.label.trim() ? data.label : id };
 }
 
-const nodeSummaries = computed<NodeSummary[]>(() => {
+// ACT: 节点名只作只读事实展示；不绑定点击、不定位也不触发任何画布写入或选中动作。
+const nodes = computed<NodeSummary[]>(() => {
   const args = props.tool.args ?? {};
   if (props.tool.name === "nodeTools") {
     return typeof args.nodeId === "string" && args.nodeId ? [{ nodeId: args.nodeId, label: args.nodeId }] : [];
@@ -68,29 +59,6 @@ const nodeSummaries = computed<NodeSummary[]>(() => {
   for (const id of ids) if (typeof id === "string" && id && !unique.has(id)) unique.set(id, { nodeId: id, label: id });
   return [...unique.values()];
 });
-
-const getCanvas = inject<() => CanvasContext | undefined>("canvas");
-const activateCanvasPanel = inject<() => Promise<boolean>>("activateCanvasPanel");
-const nodes = computed(() => {
-  const canvas = getCanvas?.();
-  return nodeSummaries.value.map(item => ({ ...item, label: canvas?.getNodeLabel?.(item.nodeId) || item.label }));
-});
-
-async function focusNode(nodeId: string) {
-  if (await activateCanvasPanel?.() === false) return;
-  await nextTick();
-  const canvas = getCanvas?.();
-  if (!canvas) {
-    ElMessage.error("画布尚未就绪");
-    return;
-  }
-  try {
-    await canvas.call({ name: "fitCanvas", args: { nodeIds: [nodeId] } });
-    await canvas.call({ name: "selectNodes", args: { nodeIds: [nodeId] } });
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "聚焦节点失败");
-  }
-}
 </script>
 
 <style scoped lang="scss">
@@ -110,23 +78,11 @@ async function focusNode(nodeId: string) {
       min-width: 0;
       max-width: min(100%, 180px);
       padding: 2px 6px;
-      font: inherit;
       color: var(--el-text-color-regular);
       background: var(--el-fill-color-light);
       border: 1px solid transparent;
       border-radius: var(--ui-radius, 6px);
-      cursor: pointer;
-
-      &:hover {
-        color: var(--el-color-primary);
-        border-color: var(--el-color-primary-light-5);
-        background: var(--el-color-primary-light-9);
-      }
-
-      &:focus-visible {
-        outline: 2px solid var(--el-color-primary);
-        outline-offset: 2px;
-      }
+      user-select: text;
 
       svg {
         flex-shrink: 0;

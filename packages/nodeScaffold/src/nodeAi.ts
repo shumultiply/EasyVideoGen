@@ -20,19 +20,44 @@ export type NodeMediaModel = Omit<MediaModel, "mode"> & {
 export type NodeImageRequest = {
   directory: string;
   shotId?: string;
+  targetNodeId?: string;
+  newNode?: boolean;
+  purpose?: "asset" | "characterMaster" | "shotKeyframe";
   providerId: string;
   modelId: string;
   prompt: string;
   outputDirectory: string;
   sessionFile?: string;
   images?: { path: string; mimeType: string }[];
+  referenceOrder?: MediaGenerationRequest["referenceOrder"];
   ratio?: string;
   size?: string;
   other?: Record<string, unknown>;
 };
-export type NodeImageResult = { path: string; mimeType: string; mediaType: "image"; taskId?: string; directory?: string };
-export type NodeVideoRequest = Omit<MediaGenerationRequest, "size"> & { directory: string; outputDirectory: string; sessionFile?: string };
-export type NodeVideoResult = { path: string; mimeType: string; mediaType: "video"; taskId?: string; directory?: string };
+export type NodeImageResult = { path: string; mimeType: string; mediaType: "image"; sha256?: string; taskId?: string; directory?: string; request?: MediaGenerationRequest; adjustments?: NodeMediaAdjustment[] };
+export type NodeVideoRequest = Omit<MediaGenerationRequest, "size"> & {
+  directory: string;
+  outputDirectory: string;
+  sessionFile?: string;
+  /** 让服务端按当前画布节点读取同源上游文本，并把任务结果写回同一节点。 */
+  targetNodeId?: string;
+  upstreamText?: "auto" | "always" | "never";
+};
+export type NodeVideoResult = { path: string; mimeType: string; mediaType: "video"; sha256?: string; taskId?: string; directory?: string; request?: MediaGenerationRequest; adjustments?: NodeMediaAdjustment[] };
+/**
+ * ACT: 一次节点生成调用的显式归属，由节点 execute(context)/节点入口逐次传入。
+ * 手动点击节点显式传空对象；不得从页面级全局状态（其它并行生成、当前窗口）推断调用者身份。
+ */
+export type NodeMediaCallContext = {
+  sessionFile?: string;
+  runId?: string;
+  /** 服务端登记的画布操作身份；提交时随 /batch 带上，供入口核对归属。 */
+  opId?: string;
+  taskId?: string;
+  executorGeneration?: number;
+  /** 当前画布的工作区相对路径；手工节点入口据此核验首尾帧来源与人物锚点。 */
+  canvasPath?: string;
+};
 export type NodeMediaPriceRequest = (NodeImageRequest & { mediaType: "image" }) | (NodeVideoRequest & { mediaType: "video" });
 export type NodeMediaPrice = { price: string; tips: string };
 export type NodeMediaAdjustment = { field: string; from: unknown; to: unknown; reason: "default" | "clamp" | "disabled"; message: string };
@@ -63,7 +88,14 @@ export type NodeAiTool = {
 
 async function readResult<T>(response: Response): Promise<T> {
   const result = await response.json();
-  if (!response.ok || result.code !== 200) throw Object.assign(new Error(result.message || `AI 请求失败（HTTP ${response.status}），请稍后重试。`), { status: response.status, code: result.data?.code ?? result.code, data: result.data });
+  if (!response.ok || result.code !== 200) {
+    // ACT: 能力/参数校验的 issues 是用户看到的真实原因；message 未包含时一并拼入，不再只剩泛化提示。
+    const issues: unknown[] = Array.isArray(result.data) ? result.data : Array.isArray(result.data?.issues) ? result.data.issues : [];
+    const issueText = issues.map(item => (item as { message?: unknown } | null)?.message).filter((item: unknown): item is string => typeof item === "string" && !!item.trim()).join("；");
+    const base = result.message || `AI 请求失败（HTTP ${response.status}），请稍后重试。`;
+    const message = issueText && !base.includes(issueText) ? `${base}：${issueText}` : base;
+    throw Object.assign(new Error(message), { status: response.status, code: result.data?.code ?? result.code, data: result.data });
+  }
   return result.data;
 }
 
@@ -261,6 +293,35 @@ async function requestModel(input: NodeAiRequest, context: Context, model: Model
   return stream;
 }
 
+/**
+ * ACT: 媒体任务状态查询失败按时间窗口判定，而不是连续次数。
+ * 健康响应清零计时；只有从本轮第一次失败起持续超过窗口（默认 10 分钟）才放弃等待，
+ * 避免短时抖动或供应商偶发 500 把仍在正常执行的任务误判成失败。
+ */
+export type MediaPollFailureWindow = {
+  windowMs: number;
+  recordFailure(): number;
+  reset(): void;
+  exceeded(): boolean;
+  firstFailureAt(): number | undefined;
+};
+
+export function createMediaPollFailureWindow(options: { windowMs?: number; now?: () => number } = {}): MediaPollFailureWindow {
+  const windowMs = options.windowMs ?? 10 * 60_000;
+  const now = options.now ?? Date.now;
+  let firstFailureAt: number | undefined;
+  return {
+    windowMs,
+    recordFailure() {
+      firstFailureAt ??= now();
+      return now() - firstFailureAt;
+    },
+    reset() { firstFailureAt = undefined; },
+    exceeded() { return firstFailureAt !== undefined && now() - firstFailureAt >= windowMs; },
+    firstFailureAt() { return firstFailureAt; },
+  };
+}
+
 export function useNodeAi() {
   const controller = new AbortController();
   onScopeDispose(() => controller.abort());
@@ -341,26 +402,44 @@ export function useNodeAi() {
     }
   }
 
-  async function generateMedia<T extends "image" | "video">(mediaType: T, input: NodeImageRequest | NodeVideoRequest, signal?: AbortSignal) {
+  async function generateMedia<T extends "image" | "video">(mediaType: T, input: NodeImageRequest | NodeVideoRequest, context: NodeMediaCallContext = {}, signal?: AbortSignal) {
     const waitingSignal = requestSignal(signal);
+    // ACT: 批次 id 在请求发出前生成；节点停止/删除可能发生在拿到 taskId 之前，服务端要能按批次撤回尚未发出的排队任务。
+    const batchId = crypto.randomUUID();
     let id: string | undefined;
     let canceled = false;
     try {
       const submit = async (estimateId?: string) => {
         // ACT: 画布节点与 Agent 批量工具共用 /batch 过门入口；单节点提交一个请求，
         // 保持「一次估算、一次确认、一个任务行」的行为，后续多节点聚合可直接扩 requests。
-        const { directory, sessionFile, ...request } = input as (typeof input) & { sessionFile?: string };
-        const result = await readResult<{ tasks: { index: number; id: string; adjustments?: NodeMediaAdjustment[] }[] }>(await fetch("/api/ai/media/batch", {
+        const { directory, sessionFile: inputSessionFile, ...request } = input as (typeof input) & { sessionFile?: string };
+        // ACT: 调用者身份只看本次显式传入的 context；手动入口没有 context，不猜 run/opId，也不借同窗口的 Agent 生成。
+        const sessionFile = context.sessionFile ?? inputSessionFile;
+        const canvasPath = context.canvasPath ?? "";
+        const result = await readResult<{ tasks: { index: number; id: string; adjustments?: NodeMediaAdjustment[]; request?: MediaGenerationRequest }[] }>(await fetch("/api/ai/media/batch", {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
-          body: JSON.stringify({ directory, mediaType, requests: [request], ...(sessionFile ? { sessionFile } : {}), ...(estimateId ? { estimateId } : {}) }),
+          body: JSON.stringify({
+            directory, mediaType, requests: [request], batchId,
+            ...(canvasPath ? { canvasPath } : {}),
+            ...(sessionFile ? { sessionFile } : {}),
+            ...(sessionFile ? { originSessionFile: sessionFile } : {}),
+            ...(context.runId ? { runId: context.runId } : {}),
+            ...(context.opId ? { opId: context.opId } : {}),
+            ...(context.taskId ? { taskId: context.taskId } : {}),
+            // ACT: 节点生成也是外部付费动作；随请求带上桥执行代次，服务端在提交/发供应商前复核，
+            // 接管后旧窗口不能再建单。
+            ...(typeof context.executorGeneration === "number" ? { executorGeneration: context.executorGeneration } : {}),
+            // ACT: 制作/分支/画布身份由服务端按登记该 opId 的冻结记录决定，客户端不再上传不可信身份。
+            ...(estimateId ? { estimateId } : {}),
+          }),
           signal: waitingSignal,
         }));
         const task = result.tasks.find(item => item.index === 0);
         if (!task) throw Object.assign(new Error("预算确认未通过，已取消本次生成"), { blocked: true, estimateId, totalQuantity: 1 });
         return task;
       };
-      let submitted: { id: string; adjustments?: NodeMediaAdjustment[] };
+      let submitted: { id: string; adjustments?: NodeMediaAdjustment[]; request?: MediaGenerationRequest };
       try {
         submitted = await submit();
       } catch (error) {
@@ -384,26 +463,28 @@ export function useNodeAi() {
         submitted = await submit(estimate.estimateId);
       }
       id = submitted.id;
-      // ACT: 服务端已把 adjustments 写入任务 request；这里同步告警，避免节点侧静默改参。
-      if (submitted.adjustments?.length) console.warn(`媒体生成参数已按目标模型能力调整（任务 ${id}）：${submitted.adjustments.map(item => item.message).join("；")}`);
       let pollInterval = 2000;
-      let pollFailures = 0;
+      const pollFailures = createMediaPollFailureWindow();
       while (true) {
         waitingSignal.throwIfAborted();
-        let task: { status: string; result?: { path: string; mimeType: string; mediaType: T }[]; error?: string } | undefined;
+        let task: { status: string; result?: { path: string; mimeType: string; mediaType: T; sha256?: string }[]; error?: string } | undefined;
         try {
-          task = await readResult<{ status: string; result?: { path: string; mimeType: string; mediaType: T }[]; error?: string }>(
+          task = await readResult<{ status: string; result?: { path: string; mimeType: string; mediaType: T; sha256?: string }[]; error?: string }>(
             await fetch(`/api/ai/media/task?id=${encodeURIComponent(id)}`, { cache: "no-store", signal: waitingSignal }));
         } catch (error) {
           if (waitingSignal.aborted) throw error;
           const status = error && typeof error === "object" && "status" in error ? Number(error.status) : 0;
-          // ACT: 任务不存在等永久 4xx 立即失败；网络、限流与服务端错误有界退避，避免节点无限 generating。
+          // ACT: 任务不存在等永久 4xx 立即失败；网络、限流与服务端错误按时间窗口放弃，避免节点无限 generating。
           if (status >= 400 && status < 500 && status !== 408 && status !== 429) throw error;
-          pollFailures++;
-          if (pollFailures >= 10) throw error;
-          if (pollFailures === 1) console.warn(`媒体任务 ${id} 状态查询暂时失败，将继续重试`, error);
+          const elapsed = pollFailures.recordFailure();
+          if (elapsed >= pollFailures.windowMs) throw error;
+          if (elapsed === 0) console.warn(`媒体任务 ${id} 状态查询暂时失败，将继续重试`, error);
         }
-        if (task?.status === "succeeded") return task.result!.map(asset => ({ ...asset, taskId: id, directory: input.directory }));
+        if (task?.status === "succeeded") return task.result!.map(asset => ({
+          ...asset, taskId: id, directory: input.directory,
+          ...(submitted.request ? { request: submitted.request } : {}),
+          ...(submitted.adjustments?.length ? { adjustments: submitted.adjustments } : {}),
+        }));
         if (task?.status === "failed") throw new Error(task.error || "生成失败");
         if (task?.status === "canceled") {
           canceled = true;
@@ -412,8 +493,8 @@ export function useNodeAi() {
         // ACT: unknown 是待裁定态（提交/轮询无法确认供应商结果），不自动轮询；
         // 节点立即结束，由用户到任务中心「状态不明」确认后再认领或重试。
         if (task?.status === "unknown") throw new Error(`任务状态不明（${id}），请到任务中心「状态不明」确认供应商结果`);
-        // ACT: 只有 pending/running 才算健康轮询；unknown 与空响应不得把连续失败计数清零。
-        if (task?.status === "pending" || task?.status === "running") pollFailures = 0;
+        // ACT: 只有 pending/running 才算健康轮询；unknown 与空响应不得把失败窗口清零。
+        if (task?.status === "pending" || task?.status === "running") pollFailures.reset();
         let timer: ReturnType<typeof setTimeout> | undefined;
         let cancel = () => {};
         try {
@@ -433,22 +514,28 @@ export function useNodeAi() {
       if (!canceled && !waitingSignal.aborted && error && typeof error === "object") {
         Object.assign(error, { directory: input.directory, ...(id ? { taskId: id } : {}) });
       }
-      // ACT: 中断等待时尽力取消服务端任务；提交后拿不到 id 的极短窗口内任务会继续跑完，产物仍落工作区。
-      if (waitingSignal.aborted && id) {
+      // ACT: 停止等待只取消“尚未提交供应商”的排队任务，防止节点停止/删除后仍在队列里开单；
+      // 已提交/已有句柄的任务保留给供应商终态，避免把已计费结果取消掉。
+      // 拿不到 taskId 时按批次 + 节点落盘目录撤回，覆盖“批量请求还在路上”的窗口。
+      if (waitingSignal.aborted) {
+        const body = id
+          ? { id, onlyUnsubmitted: true }
+          : { directory: input.directory, batchId, outputDirectories: [input.outputDirectory] };
         void fetch("/api/ai/media/cancel", {
-          method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" }, body: JSON.stringify({ id }),
+          method: "POST", headers: { "Content-Type": "application/json", "x-easyvideogen-workspace": "1" },
+          body: JSON.stringify(body), keepalive: true,
         }).catch(() => {});
       }
       throw error;
     }
   }
 
-  function generateImage(input: NodeImageRequest, signal?: AbortSignal) {
-    return generateMedia("image", input, signal);
+  function generateImage(input: NodeImageRequest, context: NodeMediaCallContext = {}, signal?: AbortSignal) {
+    return generateMedia("image", input, context, signal);
   }
 
-  function generateVideo(input: NodeVideoRequest, signal?: AbortSignal) {
-    return generateMedia("video", input, signal);
+  function generateVideo(input: NodeVideoRequest, context: NodeMediaCallContext = {}, signal?: AbortSignal) {
+    return generateMedia("video", input, context, signal);
   }
 
   async function generate(input: NodeAiRequest): Promise<NodeAiResult> {
